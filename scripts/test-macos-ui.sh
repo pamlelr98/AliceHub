@@ -27,4 +27,13 @@ assert os.path.isdir(game["path"]) and game["id"], game
 PY
 if "$BIN" --macos-play nonexistent; then echo "Unknown game accepted" >&2; exit 1; fi
 if "$BIN" --macos-open invalid; then echo "Unknown screen accepted" >&2; exit 1; fi
+"$BIN" --macos-online-catalog > "$DATA/catalog.json"
+python3 - "$DATA/catalog.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = json.load(f)
+assert data["enabled"] is False and isinstance(data["games"], list), data
+PY
+if "$BIN" --macos-import "$DATA"; then echo "Managed root accepted as import" >&2; exit 1; fi
+if "$BIN" --macos-save nonexistent backup; then echo "Unknown game accepted for backup" >&2; exit 1; fi
 echo "Native UI bridge smoke checks passed (synthetic library only; no game launched)."

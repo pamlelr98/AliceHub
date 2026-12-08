@@ -9,6 +9,7 @@ struct MacGame: Decodable, Identifiable, Hashable {
     let engineLabel: String
     let path: String
     let savePath: String?
+    let managerPath: String?
     let artworkPath: String?
     let encoding: String?
 }
@@ -75,6 +76,7 @@ final class MacLibrary: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var status = ""
     @Published var error: String?
+    @Published private(set) var notice = ""
     static var activeSession = false
 
     func refresh() {
@@ -95,19 +97,27 @@ final class MacLibrary: ObservableObject {
         }
         execute(args, message: "Close the classic window to return.")
     }
+    func perform(_ args: [String], message: String) { execute(args, message: message) }
+    func request<T: Decodable>(_ args: [String], message: String, as: T.Type) async throws -> T {
+        guard !busy else { throw CocoaError(.userCancelled) }
+        begin(message)
+        defer { end() }
+        let data = try await Task.detached { try MacBridge.run(args, captureJSON: true) }.value
+        return try JSONDecoder().decode(T.self, from: data)
+    }
     private func execute(_ args: [String], message: String) {
         guard !busy else { return }
         begin(message)
         Task {
             defer { end(); NSApp.activate(ignoringOtherApps: true) }
-            do { _ = try await Task.detached { try MacBridge.run(args) }.value }
+            do { _ = try await Task.detached { try MacBridge.run(args) }.value; notice = "Operation completed." }
             catch { self.error = error.localizedDescription }
             do { apply(try await Task.detached { try MacBridge.library() }.value) }
             catch { if self.error == nil { self.error = error.localizedDescription } }
         }
     }
     private func apply(_ snapshot: MacLibrarySnapshot) { root = snapshot.root; games = snapshot.games }
-    private func begin(_ text: String) { busy = true; Self.activeSession = true; status = text; error = nil }
+    private func begin(_ text: String) { busy = true; Self.activeSession = true; status = text; error = nil; notice = "" }
     private func end() { busy = false; Self.activeSession = false; status = "" }
     func reveal(_ path: String) {
         guard FileManager.default.fileExists(atPath: path) else {

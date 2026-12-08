@@ -1,4 +1,6 @@
 /build/
+/build-macos/
+/build-macos.log
 /project/keystore.jks
 /project/app/build/
 /project/app/src/main/assets/

@@ -4,6 +4,14 @@
 #include "platform.h"
 #include "install_transaction.h"
 #include "cJSON.h"
+#include "local_import.h"
+#include "save_store.h"
+#include "mods.h"
+#include "online_install.h"
+#include <curl/curl.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +43,28 @@ static const HubGame *lookup(const HubLibrary *library, const char *id)
         if (!strcmp(library->games[i].instance_id, id)) return &library->games[i];
     return NULL;
 }
+/* The process retains this lock through classic UI or an engine launch.
+ * CLOEXEC prevents an engine from retaining the manager lock. */
+static bool acquire_library_lock(void)
+{
+    char path[HUB_PATH_SIZE];
+    int n = snprintf(path, sizeof(path), "%s/.macos-manager.lock", hub_root());
+    if (n < 0 || n >= sizeof(path)) return false;
+    int fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    if (flock(fd, LOCK_EX | LOCK_NB)) { close(fd); return false; }
+    return true; /* closed by the OS when this process exits */
+}
+
+static int print_json(cJSON *doc)
+{
+    char *json = doc ? cJSON_PrintUnformatted(doc) : NULL;
+    int result = json && puts(json) != EOF ? 0 : 1;
+    cJSON_free(json);
+    cJSON_Delete(doc);
+    return result;
+}
+
 static int library_json(void)
 {
     HubLibrary library = {0};
@@ -58,6 +88,8 @@ static int library_json(void)
             !cJSON_AddStringToObject(row, "path", path)) goto done;
         if (hub_game_save_path(hub_root(), game, save) &&
             !cJSON_AddStringToObject(row, "savePath", save)) goto done;
+        if (hub_game_save_manager_path(hub_root(), game, save) &&
+            !cJSON_AddStringToObject(row, "managerPath", save)) goto done;
         if (picker_art_macos_reference(path, art) &&
             !cJSON_AddStringToObject(row, "artworkPath", art)) goto done;
         if (game->engine != HUB_SYSTEM3 &&
@@ -85,14 +117,269 @@ static bool screen_args(int argc, char **argv)
     if (argc < 3) return false;
     const char *screen = argv[2];
     if (!strcmp(screen, "settings") || !strcmp(screen, "local-import.files") ||
-        !strcmp(screen, "online.catalog") || !strcmp(screen, "online.tasks")) return argc == 3;
+        !strcmp(screen, "online.catalog") || !strcmp(screen, "online.tasks") || !strcmp(screen, "online.access")) return argc == 3;
     if (!strcmp(screen, "details") || !strcmp(screen, "saves.manager") ||
         !strcmp(screen, "mods.categories")) return argc == 4 && *argv[3];
     return false;
 }
+static bool stopping(void *unused)
+{
+    (void)unused;
+    return hub_platform_quit_requested();
+}
+static bool import_progress(void *unused, const char *detail, uint64_t done, uint64_t total)
+{
+    (void)detail; (void)done; (void)total;
+    return !stopping(unused);
+}
+static int import_game(const char *source)
+{
+    char error[160] = {0};
+    HubGame game = {0};
+    ImportCallbacks cb = {.update = import_progress};
+    char *real_source = realpath(source, NULL);
+    char *real_root = realpath(hub_root(), NULL);
+    bool safe = false;
+    if (real_source && real_root && strcmp(real_source, "/")) {
+        size_t a = strlen(real_source), b = strlen(real_root);
+        /* Never import the managed library itself, its parent, or its child. */
+        safe = !(a <= b && !strncmp(real_root, real_source, a) &&
+                   (real_root[a] == '/' || !real_root[a])) &&
+               !(b <= a && !strncmp(real_source, real_root, b) &&
+                   (real_source[b] == '/' || !real_source[b]));
+    }
+    free(real_source); free(real_root);
+    if (!safe || source[0] != '/') return fail("Choose a game folder/archive outside the managed library");
+    if (!hub_install_recover(hub_root())) return fail("Install recovery needed");
+    if (!hub_local_import(hub_root(), source, &cb, &game, error))
+        return fail(*error ? error : "Import failed");
+    return 0;
+}
+static int save_command(const char *id, const char *operation)
+{
+    static const char *const names[HUB_SAVE_OP_COUNT] = {
+        "prepare", "import", "export", "export-pc", "backup", "restore", "sync", "pull", "push"
+    };
+    HubSaveOp op = HUB_SAVE_OP_COUNT;
+    for (int i = 0; i < HUB_SAVE_OP_COUNT; ++i)
+        if (!strcmp(operation, names[i])) op = (HubSaveOp)i;
+    if (op == HUB_SAVE_OP_COUNT) return fail("Invalid save operation");
+    HubLibrary library = {0};
+    if (!scan_library(&library)) return fail("Could not scan library");
+    const HubGame *game = lookup(&library, id);
+    HubSaveResult result = {0};
+    bool ok = game && hub_save_run(hub_root(), game, op, NULL, &result);
+    hub_library_free(&library);
+    if (!ok) return fail(*result.error ? result.error : "Save operation failed");
+    cJSON *doc = cJSON_CreateObject();
+    if (!doc || !cJSON_AddNumberToObject(doc, "copied", result.copied) ||
+        !cJSON_AddNumberToObject(doc, "converted", result.converted) ||
+        !cJSON_AddNumberToObject(doc, "conflicts", result.conflicts)) {
+        cJSON_Delete(doc); return fail("Could not encode save result");
+    }
+    return print_json(doc);
+}
+static const ModsGame *mod_descriptor(const HubGame *game, char path[HUB_PATH_SIZE])
+{
+    return game && hub_game_path(hub_root(), game, path) ? mods_game(path, game->engine) : NULL;
+}
+static const char *mod_label(ModsKind kind)
+{
+    return kind == MODS_TRANSLATION ? "Chinese translation" :
+           kind == MODS_UNCENSORED ? "CG patch" : "Mods and patches";
+}
+static bool mod_kind(const ModsGame *desc, const char *text, ModsKind *kind)
+{
+    if (!desc || strlen(text) != 1 || text[0] < '0' || text[0] > '2') return false;
+    *kind = (ModsKind)(text[0] - '0');
+    return *kind == desc->kind || (*kind == MODS_UNCENSORED && mods_game_has_uncensored(desc));
+}
+static int mod_state(const char *id)
+{
+    HubLibrary library = {0};
+    if (!scan_library(&library)) return fail("Could not scan library");
+    const HubGame *game = lookup(&library, id);
+    char path[HUB_PATH_SIZE];
+    const ModsGame *desc = mod_descriptor(game, path);
+    cJSON *doc = cJSON_CreateArray();
+    bool ok = game && doc;
+    if (desc && ok) {
+        for (int k = MODS_ARCHIVE; k <= MODS_UNCENSORED; ++k) {
+            if (k != desc->kind && (k != MODS_UNCENSORED || !mods_game_has_uncensored(desc))) continue;
+            ModsInstalled installed = {0};
+            bool readable = mods_installed(path, k, &installed);
+            cJSON *row = cJSON_CreateObject();
+            if (!row || !cJSON_AddItemToArray(doc, row)) { cJSON_Delete(row); ok = false; break; }
+            if (!cJSON_AddNumberToObject(row, "kind", k) ||
+                !cJSON_AddStringToObject(row, "title", mod_label(k)) ||
+                !cJSON_AddBoolToObject(row, "readable", readable) ||
+                !cJSON_AddBoolToObject(row, "installed", installed.installed) ||
+                !cJSON_AddStringToObject(row, "version", installed.version)) { ok = false; break; }
+        }
+    }
+    hub_library_free(&library);
+    if (!ok) { cJSON_Delete(doc); return fail("Could not read mod state"); }
+    return print_json(doc);
+}
+
+/* Reuse exactly the classic consent marker parser. No automatic consent. */
+extern bool hub_macos_online_consent(void);
+typedef struct { const char *id, *title; } OnlineGame;
+#include "online_catalog.inc"
+static const OnlineGame *catalog_game(const char *id)
+{
+    for (size_t i = 0; i < sizeof(online_games) / sizeof(*online_games); ++i)
+        if (!strcmp(online_games[i].id, id)) return &online_games[i];
+    return NULL;
+}
+static bool network_begin(void)
+{
+    if (!hub_macos_online_consent() || !hub_socket_acquire()) return false;
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+        hub_socket_release(); return false;
+    }
+    return true;
+}
+static void network_end(void) { curl_global_cleanup(); hub_socket_release(); }
+static void transfer_report(void *ctx, uint64_t present, uint64_t received)
+{ (void)ctx; (void)present; (void)received; }
+static void transfer_step(void *ctx, const char *step, uint64_t done, uint64_t total)
+{ (void)ctx; (void)step; (void)done; (void)total; }
+
+static int online_catalog_json(void)
+{
+    cJSON *doc = cJSON_CreateObject();
+    cJSON *rows = doc ? cJSON_AddArrayToObject(doc, "games") : NULL;
+    if (!rows || !cJSON_AddBoolToObject(doc, "enabled", hub_macos_online_consent())) goto bad;
+    for (size_t i = 0; i < sizeof(online_games) / sizeof(*online_games); ++i) {
+        cJSON *row = cJSON_CreateObject();
+        if (!row || !cJSON_AddItemToArray(rows, row)) { cJSON_Delete(row); goto bad; }
+        if (!cJSON_AddStringToObject(row, "id", online_games[i].id) ||
+            !cJSON_AddStringToObject(row, "title", online_games[i].title)) goto bad;
+    }
+    return print_json(doc);
+bad:
+    cJSON_Delete(doc); return fail("Could not encode online catalog");
+}
+static int online_command(int argc, char **argv)
+{
+    if (!catalog_game(argv[2])) return fail("Unknown catalog entry");
+    if (!network_begin()) return fail("Online access is disabled or HTTPS initialization failed");
+    OnlineTransfer transfer = {.stopping = stopping, .report = transfer_report};
+    OnlinePlan plan = {0};
+    int result = 1;
+    if (argc == 3) {
+        if (online_inspect(argv[2], &plan, &transfer)) {
+            cJSON *doc = cJSON_CreateObject();
+            if (doc && cJSON_AddStringToObject(doc, "instanceID", plan.game.instance_id) &&
+                cJSON_AddBoolToObject(doc, "installed", plan.installed) &&
+                cJSON_AddBoolToObject(doc, "conflict", plan.conflict) &&
+                cJSON_AddBoolToObject(doc, "archives", plan.archives) &&
+                cJSON_AddNumberToObject(doc, "downloadBytes", plan.download_bytes) &&
+                cJSON_AddNumberToObject(doc, "stageBytes", plan.stage_bytes) &&
+                cJSON_AddNumberToObject(doc, "availableBytes", plan.available_bytes))
+                result = print_json(doc);
+            else cJSON_Delete(doc);
+        }
+    } else if (argc == 5 && strlen(argv[3]) < sizeof(plan.game.instance_id) &&
+               (!strcmp(argv[4], "new") || !strcmp(argv[4], "update"))) {
+        /* Use the exact reviewed target/status, not a newly inferred consent
+         * to replace a local game. online_install checks again under staging. */
+        strcpy(plan.game.instance_id, argv[3]);
+        plan.installed = !strcmp(argv[4], "update");
+        if (hub_install_recover(hub_root()) && online_install(argv[2], &plan, &transfer, transfer_step))
+            result = 0;
+    }
+    network_end();
+    return result ? fail(*transfer.error ? transfer.error : "Online operation failed; check install recovery") : 0;
+}
+static bool fetch_mod(void *context, const ModsRelease *release, const char *path)
+{
+    OnlineTransfer *transfer = context;
+    OnlineEntry entry = {.path = (char *)release->name, .key = (char *)release->key, .size = release->size};
+    memcpy(entry.sha256, release->sha256, sizeof(entry.sha256));
+    return online_fetch_verified_to(release->id, &entry, path, transfer);
+}
+static int mod_command(int argc, char **argv)
+{
+    HubLibrary library = {0};
+    if (!scan_library(&library)) return fail("Could not scan library");
+    const HubGame *game = lookup(&library, argv[2]);
+    char path[HUB_PATH_SIZE], error[160] = {0};
+    const ModsGame *desc = mod_descriptor(game, path);
+    ModsKind kind;
+    bool ok = mod_kind(desc, argv[3], &kind);
+    OnlineTransfer transfer = {.stopping = stopping, .report = transfer_report};
+    ModsCallbacks cb = {.data = &transfer, .update = import_progress, .fetch = fetch_mod};
+    bool network = false, printed = false;
+    ModsCatalog catalog = {0};
+    char *json = NULL;
+    if (!ok) goto done;
+    if (!strcmp(argv[1], "--macos-mod-releases") || !strcmp(argv[1], "--macos-mod-install")) {
+        network = network_begin();
+        if (!network) { ok = false; strcpy(error, "Enable online access in classic settings first"); goto done; }
+        ok = online_fetch_json(desc->id, mods_catalog_path(kind), MODS_MAX_MANIFEST, &json, &transfer) &&
+             mods_catalog_parse(&catalog, &(ModsGame){.id = desc->id, .kind = kind}, json);
+        if (!ok) goto done;
+        if (argc == 4) {
+            cJSON *rows = cJSON_CreateArray();
+            ok = rows != NULL;
+            for (size_t i = 0; ok && i < catalog.count; ++i) {
+                ModsRelease *r = &catalog.rows[i];
+                cJSON *row = cJSON_CreateObject();
+                if (!row || !cJSON_AddItemToArray(rows, row)) { cJSON_Delete(row); ok = false; break; }
+                ok = cJSON_AddStringToObject(row, "sha", r->sha256) &&
+                     cJSON_AddStringToObject(row, "version", r->version) &&
+                     cJSON_AddStringToObject(row, "group", r->group) &&
+                     cJSON_AddNumberToObject(row, "fileID", r->file_id) &&
+                     cJSON_AddNumberToObject(row, "size", r->size) &&
+                     cJSON_AddBoolToObject(row, "patch", r->patch);
+            }
+            if (ok) { ok = print_json(rows) == 0; printed = true; }
+            else cJSON_Delete(rows);
+        } else if (argc == 6) {
+            ModsRelease *release = NULL, *base = NULL;
+            for (size_t i = 0; i < catalog.count; ++i) {
+                char id[32];
+                snprintf(id, sizeof(id), "%d", catalog.rows[i].file_id);
+                if (!strcmp(id, argv[4]) && !strcmp(catalog.rows[i].sha256, argv[5])) {
+                    release = &catalog.rows[i]; break;
+                }
+            }
+            if (release && release->patch)
+                for (size_t i = 0; i < catalog.count; ++i)
+                    if (!catalog.rows[i].patch && catalog.rows[i].file_id == release->base_id &&
+                        !strcmp(catalog.rows[i].group, release->group)) { base = &catalog.rows[i]; break; }
+            ok = release && (!release->patch || base) && hub_install_recover(hub_root()) &&
+                 mods_apply(hub_root(), game, kind, release, base, NULL, &cb, error);
+        } else ok = false;
+    } else if (hub_install_recover(hub_root())) {
+        const char *local = argc == 5 ? argv[4] : NULL;
+        ok = (!local || (local[0] == '/' && mods_archive_name(local))) &&
+             mods_apply(hub_root(), game, kind, NULL, NULL, local, &cb, error);
+    } else ok = false;
+done:
+    free(json); free(catalog.rows);
+    if (network) network_end();
+    hub_library_free(&library);
+    (void)printed;
+    return ok ? 0 : fail(*error ? error : *transfer.error ? transfer.error : "MOD operation failed");
+}
+
 int hub_macos_cli(int argc, char **argv)
 {
+    if (!acquire_library_lock()) return fail("Another AliceHub process is using this library");
     if (argc < 2 || strncmp(argv[1], "--macos-", 8)) return -1;
+    if (!strcmp(argv[1], "--macos-import") && argc == 3) return import_game(argv[2]);
+    if (!strcmp(argv[1], "--macos-save") && argc == 4) return save_command(argv[2], argv[3]);
+    if (!strcmp(argv[1], "--macos-mod-state") && argc == 3) return mod_state(argv[2]);
+    if ((!strcmp(argv[1], "--macos-mod-releases") && argc == 4) ||
+        (!strcmp(argv[1], "--macos-mod-install") && argc == 6) ||
+        (!strcmp(argv[1], "--macos-mod-local") && argc == 5) ||
+        (!strcmp(argv[1], "--macos-mod-remove") && argc == 4)) return mod_command(argc, argv);
+    if (!strcmp(argv[1], "--macos-online-catalog") && argc == 2) return online_catalog_json();
+    if ((!strcmp(argv[1], "--macos-online-inspect") && argc == 3) ||
+        (!strcmp(argv[1], "--macos-online-install") && argc == 5)) return online_command(argc, argv);
     if (!strcmp(argv[1], "--macos-library-json") && argc == 2) return library_json();
     if (!strcmp(argv[1], "--macos-play") && argc == 3 && *argv[2]) return play(argv[2]);
     if (!strcmp(argv[1], "--macos-open") && screen_args(argc, argv)) return -1;

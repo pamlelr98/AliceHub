@@ -2,6 +2,7 @@
 // and HubTheme.swift. The existing C backend handles game and save operations.
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 @MainActor
 final class MacAppDelegate: NSObject, NSApplicationDelegate {
@@ -25,7 +26,7 @@ struct AliceHubMacApp: App {
         }
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Import game…") { library.classic("local-import.files") }
+                Button("Import game…") { library.chooseImport() }
                     .keyboardShortcut("o", modifiers: [.command]).disabled(library.busy)
             }
             CommandGroup(after: .sidebar) {
@@ -118,6 +119,9 @@ private struct MacLauncher: View {
     @State private var query = ""
     @State private var selectedID: String?
     @State private var settingsPresented = false
+    @State private var management: NativeManagement?
+    @State private var dropTarget = false
+    @State private var dropURL: URL?
     private var theme: MacTheme { MacTheme.make(palette, dark: colorScheme == .dark, custom: customAccent) }
     private var favorites: Set<String> {
         Set((try? JSONDecoder().decode([String].self, from: Data(favoritesJSON.utf8))) ?? [])
@@ -149,9 +153,9 @@ private struct MacLauncher: View {
                     if library.busy {
                         ProgressView().controlSize(.small)
                         Text(library.status).font(.callout).foregroundColor(.secondary)
-                    } else { Text("\(library.games.count) installed games").font(.callout).foregroundColor(.secondary) }
+                    } else { Text(library.notice.isEmpty ? "\(library.games.count) installed games" : library.notice).font(.callout).foregroundColor(.secondary) }
                     Spacer()
-                    Button { library.classic("local-import.files") } label: {
+                    Button { library.chooseImport() } label: {
                         Label("Import game", systemImage: "plus")
                     }.buttonStyle(.borderedProminent).disabled(library.busy)
                 }.padding(14)
@@ -166,6 +170,22 @@ private struct MacLauncher: View {
             }
         }
         .sheet(isPresented: $settingsPresented) { settings }
+        .sheet(item: $management) { item in
+            NativeManagementView(library: library, selection: item)
+        }
+        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $dropTarget) { providers in
+            guard !library.busy, providers.count == 1, let provider = providers.first else { return false }
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+                guard let data = data, let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL else { return }
+                DispatchQueue.main.async { dropURL = url }
+            }
+            return true
+        }
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(dropTarget ? theme.primary : Color.clear, lineWidth: 3).allowsHitTesting(false))
+        .confirmationDialog("Import dropped game?", isPresented: Binding(get: { dropURL != nil }, set: { if !$0 { dropURL = nil } }), titleVisibility: .visible) {
+            Button("Import") { if let url = dropURL { library.importGame(url); dropURL = nil } }
+            Button("Cancel", role: .cancel) { dropURL = nil }
+        } message: { Text(dropURL?.lastPathComponent ?? "") }
         .alert("AliceHub", isPresented: Binding(get: { library.error != nil }, set: { if !$0 { library.error = nil } })) {
             Button("OK", role: .cancel) { library.error = nil }
         } message: { Text(library.error ?? "") }
@@ -188,8 +208,8 @@ private struct MacLauncher: View {
             }
             Divider().padding(.vertical, 8)
             Text("MANAGEMENT").font(.caption.weight(.semibold)).foregroundColor(.secondary)
-            sidebarAction("Online catalog", "arrow.down.circle") { library.classic("online.catalog") }
-            sidebarAction("Download tasks", "tray.and.arrow.down") { library.classic("online.tasks") }
+            sidebarAction("Online catalog", "arrow.down.circle") { management = .online }
+            sidebarAction("Download tasks", "tray.and.arrow.down") { management = .online }
             sidebarAction("Classic launcher", "rectangle.on.rectangle") { library.classic() }
             Spacer()
             Text("Native ARM64 • Experimental").font(.caption2).foregroundColor(.secondary)
@@ -218,7 +238,7 @@ private struct MacLauncher: View {
                         Image(systemName: "gamecontroller").font(.largeTitle).foregroundColor(.secondary)
                         Text(query.isEmpty ? "No games to show" : "No matching games").font(.headline)
                         Button(query.isEmpty ? "Import game" : "Clear search") {
-                            if query.isEmpty { library.classic("local-import.files") } else { query = "" }
+                            if query.isEmpty { library.chooseImport() } else { query = "" }
                         }.disabled(library.busy)
                     }.frame(maxWidth: .infinity).padding(48)
                 } else {
@@ -277,15 +297,15 @@ private struct MacLauncher: View {
                  .clipShape(RoundedRectangle(cornerRadius: 18))
                 Text("Game management").font(.title3.bold())
                 VStack(spacing: 0) {
-                    managementRow("Save manager", "externaldrive") { library.classic("saves.manager", game: game) }
+                    managementRow("Save manager", "externaldrive") { management = .saves(game) }
                     if game.engine != "system3" {
                         Divider()
-                        managementRow("MODs and translation patches", "shippingbox") { library.classic("mods.categories", game: game) }
+                        managementRow("MODs and translation patches", "shippingbox") { management = .mods(game) }
                     }
                     Divider()
                     managementRow("More game settings", "slider.horizontal.3") { library.classic("details", game: game) }
                 }.background(theme.surface).clipShape(RoundedRectangle(cornerRadius: 18))
-                Text("Management tools currently open the original AliceHub window.").font(.caption).foregroundColor(.secondary)
+                Text("Advanced options remain available in the classic launcher.").font(.caption).foregroundColor(.secondary)
                 Button { toggleFavorite(game) } label: {
                     Label(favorites.contains(game.id) ? "Remove favorite" : "Add favorite",
                           systemImage: favorites.contains(game.id) ? "star.fill" : "star")

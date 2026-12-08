@@ -11,7 +11,7 @@ brew install cmake ninja pkgconf python bison flex sdl2 sdl2_mixer freetype libp
 bash scripts/build-macos.sh
 ```
 
-Run with `open build-macos/AliceHub.app`. The native library, search, favorites, engine filters, theme and game detail are implemented. Classic SDL2 screens handle import, online catalog, save management and MOD actions for now. Close the classic window to return. Run `bash scripts/test-macos-ui.sh` after building. See [NATIVE_UI.md](NATIVE_UI.md). For a developer-only DMG use `bash scripts/build-macos.sh --dmg`. The initial package depends on Homebrew libraries; ad-hoc signing is not notarization. Do not redistribute as a standalone release. The build writes the dependency audit to `build-macos/dylib-dependencies.txt`.
+Run with `open build-macos/AliceHub.app`. The native library, search, favorites, engine filters, theme and game detail are implemented. Native SwiftUI now handles import/drag-drop, save management, MOD releases/local install/removal, and online catalog with review/install through the existing backend. Classic remains available for online consent, advanced tools and detailed download controls. Close its window to return. Run `bash scripts/test-macos-ui.sh` after building. See [NATIVE_UI.md](NATIVE_UI.md). For a developer-only DMG use `bash scripts/build-macos.sh --dmg`. The initial package depends on Homebrew libraries; ad-hoc signing is not notarization. Do not redistribute as a standalone release. The build writes the dependency audit to `build-macos/dylib-dependencies.txt`.
 
 ## First smoke test
 

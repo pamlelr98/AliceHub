@@ -13,6 +13,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 #ifdef ALICEHUB_HUB_APP
 #include "hub.h"
@@ -70,10 +73,20 @@ static void trim_trailing_slashes(char *path)
 static bool get_exe_dir(char out[HUB_PATH_SIZE])
 {
     char exe[HUB_PATH_SIZE];
+#ifdef __APPLE__
+    uint32_t size = sizeof(exe);
+    if (_NSGetExecutablePath(exe, &size) != 0)
+        return false;
+    char canonical[PATH_MAX];
+    if (!realpath(exe, canonical) || strlen(canonical) >= sizeof(exe))
+        return false;
+    strcpy(exe, canonical);
+#else
     ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (len <= 0 || (size_t)len >= sizeof(exe))
         return false;
     exe[len] = '\0';
+#endif
     char *slash = strrchr(exe, '/');
     if (!slash)
         return false;
@@ -87,6 +100,10 @@ static bool get_exe_dir(char out[HUB_PATH_SIZE])
 
 static bool get_appimage_dir(char out[HUB_PATH_SIZE])
 {
+#ifdef __APPLE__
+    (void)out;
+    return false;
+#else
     const char *appimage = getenv("APPIMAGE");
     if (!appimage || appimage[0] != '/')
         return false;
@@ -101,6 +118,7 @@ static bool get_appimage_dir(char out[HUB_PATH_SIZE])
     else
         *slash = '\0';
     return true;
+#endif
 }
 
 /* =========================================================================
@@ -256,7 +274,13 @@ static void resolve_root_once(void)
             (size_t)snprintf(candidate, sizeof(candidate), "%s/AliceHub", xdg) < sizeof(candidate)) {
             strcpy(resolved_root, candidate);
         } else if (home && home[0] == '/' &&
-                   (size_t)snprintf(candidate, sizeof(candidate), "%s/.local/share/AliceHub", home) < sizeof(candidate)) {
+                   (size_t)snprintf(candidate, sizeof(candidate),
+#ifdef __APPLE__
+                   "%s/Library/Application Support/AliceHub", home
+#else
+                   "%s/.local/share/AliceHub", home
+#endif
+                   ) < sizeof(candidate)) {
             strcpy(resolved_root, candidate);
         } else if (!resolve_private_tmp_root(resolved_root)) {
             root_resolve_failed = true;
@@ -289,6 +313,12 @@ static void resolve_asset_dir_once(void)
             return;
     }
     if (get_exe_dir(exe_dir)) {
+#ifdef __APPLE__
+        if ((size_t)snprintf(candidate, sizeof(candidate), "%s/../Resources/alicehub", exe_dir) < sizeof(candidate) && is_dir(candidate)) {
+            strcpy(resolved_asset_dir, candidate);
+            return;
+        }
+#endif
         if ((size_t)snprintf(candidate, sizeof(candidate), "%s/../share/alicehub", exe_dir) < sizeof(candidate) &&
             is_dir(candidate)) {
             strcpy(resolved_asset_dir, candidate);
@@ -409,12 +439,20 @@ bool hub_engine_path(char out[HUB_PATH_SIZE], HubEngine engine)
 
 const char *hub_platform_badge(void)
 {
+#ifdef __APPLE__
+    return "MACOS HUB";
+#else
     return "LINUX HUB";
+#endif
 }
 
 const char *hub_platform_name(void)
 {
+#ifdef __APPLE__
+    return "macOS";
+#else
     return "Linux";
+#endif
 }
 
 const char *hub_storage_label(void)

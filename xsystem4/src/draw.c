@@ -133,6 +133,8 @@ static const GLchar draw_glsl_preamble[] =
 	"precision highp float;\n"
 	"precision highp int;\n"
 	"precision highp sampler2D;\n";
+#elif defined(ALICEHUB_MACOS)
+	"#version 410 core\n";
 #else
 	"#version 140\n";
 #endif

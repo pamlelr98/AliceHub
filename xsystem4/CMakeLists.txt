@@ -60,7 +60,13 @@ if(ALICEHUB_LINUX)
     message(WARNING "libsndfile headers do not declare SF_FORMAT_OPUS; Opus audio may be unavailable")
   endif()
 
-  pkg_check_modules(LINUX_GLES REQUIRED IMPORTED_TARGET glesv2)
+  if(ALICEHUB_MACOS)
+    find_package(OpenGL REQUIRED)
+    set(XSYS4_GL_TARGET OpenGL::GL)
+  else()
+    pkg_check_modules(LINUX_GLES REQUIRED IMPORTED_TARGET glesv2)
+    set(XSYS4_GL_TARGET PkgConfig::LINUX_GLES)
+  endif()
   find_package(PNG REQUIRED)
   find_package(ZLIB REQUIRED)
   find_package(Threads REQUIRED)
@@ -150,8 +156,12 @@ endif()
 
 target_compile_definitions(xsystem4 PRIVATE
   _DEFAULT_SOURCE
-  USE_GLES
   )
+if(ALICEHUB_MACOS)
+  target_compile_definitions(xsystem4 PRIVATE ALICEHUB_MACOS GL_SILENCE_DEPRECATION)
+else()
+  target_compile_definitions(xsystem4 PRIVATE USE_GLES)
+endif()
 
 target_include_directories(xsystem4 PRIVATE include)
 
@@ -372,7 +382,7 @@ elseif(NINTENDO_SWITCH)
   pkg_check_modules(SWITCH_GLES REQUIRED IMPORTED_TARGET glesv2)
   target_link_libraries(xsystem4 PRIVATE PkgConfig::SWITCH_GLES EGL glapi drm_nouveau stdc++)
 elseif(ALICEHUB_LINUX)
-  target_link_libraries(xsystem4 PRIVATE PkgConfig::LINUX_GLES PNG::PNG Threads::Threads ${CMAKE_DL_LIBS})
+  target_link_libraries(xsystem4 PRIVATE ${XSYS4_GL_TARGET} PNG::PNG Threads::Threads ${CMAKE_DL_LIBS})
   install(DIRECTORY fonts shaders DESTINATION share/alicehub/xsystem4)
 else()
   target_link_libraries(xsystem4 PRIVATE GLESv3)

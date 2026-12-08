@@ -200,6 +200,8 @@ static const GLchar glsl_preamble[] =
 	"precision highp int;\n"
 	"precision highp sampler2D;\n"
 	"precision highp usampler2D;\n";
+#elif defined(ALICEHUB_MACOS)
+	"#version 410 core\n";
 #else
 	"#version 140\n";
 #endif
@@ -1376,6 +1378,11 @@ int gfx_init(void)
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+#elif defined(ALICEHUB_MACOS)
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+	SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
 #else
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
 	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
@@ -1394,7 +1401,7 @@ int gfx_init(void)
 	alicehub_ios_prepare_window(sdl.window);
 #endif
 
-#ifndef USE_GLES
+#if !defined(USE_GLES) && !defined(ALICEHUB_MACOS)
 	glewExperimental = GL_TRUE;
 	GLenum err = glewInit();
 	if (err != GLEW_OK && err != GLEW_ERROR_NO_GLX_DISPLAY)

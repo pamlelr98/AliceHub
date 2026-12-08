@@ -327,6 +327,10 @@ static bool download_file(const char *url, const char *dst_path, uint64_t expect
 #ifdef ALICEHUB_LINUX
 static bool linux_self_update_target(char out[HUB_PATH_SIZE])
 {
+#ifdef __APPLE__
+    (void)out;
+    return false;
+#endif
     const char *appimage = getenv("APPIMAGE");
     if (!appimage || appimage[0] != '/')
         return false;
@@ -668,6 +672,10 @@ static bool start_worker(UpdateJobKind job)
 
 void hub_start_update_check(void)
 {
+#ifdef __APPLE__
+    auto_check_enabled = false;
+    return;
+#endif
     auto_check_enabled = hub_update_enabled(hub_root());
     if (!auto_check_enabled || !hub_https_ready() || !hub_update_valid_commit(ALICEHUB_GIT_COMMIT))
         return;
@@ -953,6 +961,12 @@ static bool input(HubApp *app, size_t *focus, const HubGame *unused, HubInput ev
 
 void hub_register_update_check(HubApp *app)
 {
+#ifdef __APPLE__
+    // macOS development builds do not have a compatible release/update channel.
+    (void)app;
+    auto_check_enabled = false;
+    return;
+#endif
     auto_check_enabled = hub_update_enabled(hub_root());
     static const HubScreen screen = {"update-check", draw, input};
     static HubActionEntry entry = {.screen_id = "update-check"};

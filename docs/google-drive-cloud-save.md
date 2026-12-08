@@ -2,7 +2,30 @@
 
 Status: design contract only; no cloud provider or Windows helper is implemented by this document.
 
-## Scope
+## Phase 0 — LAN-first sync (mandatory before Google Drive)
+Use a real local network provider, not merely an in-process mock. One MacBook (Apple Silicon) or Windows PC hosts a lightweight Python 3 HTTP server; Android, iPhone, iPad, macOS and a Windows companion connect to the same server via the host's private LAN address and port. No Google account, internet, paid infrastructure or GitHub Actions required for this phase. The server stays available while the host is awake; offline clients retain local saves.
+
+### Planned server
+- tools/save-sync-dev/server.py, test_server.py, README.md; shared protocol fixtures in tests/fixtures/cloud-save/.
+- Default bind loopback; explicit LAN bind to the host interface, port 8765. Display reachable address in setup. On clients enter address manually; QR pairing and mDNS/Bonjour discovery are optional later enhancements, never required. Same Wi-Fi or wired LAN, with client isolation disabled if needed.
+- Require a locally generated random pairing token, not committed to Git. Use a dedicated firewall rule restricted to the trusted local subnet. No public exposure or router port forwarding. HTTP only for synthetic test saves on a trusted LAN; use authenticated HTTPS with a trusted/pinned certificate before testing real saves. Android network security and iOS local network permission/ATS changes must be debug-scoped; release security remains unchanged.
+- Store test snapshots separately from active game directories. Bound request sizes, validate paths and IDs, reject symlinks and traversal, serialize atomic writes, and never overwrite immutable snapshots. Host shutdown or connection failure must not change a client's active saves.
+
+### Shared provider contract
+Define CloudSaveProvider (health, list complete manifests with pagination, put immutable payload, publish manifest after payload validation, fetch payload by ID). LAN and later Google Drive implement this contract; the sync planner, mode gate, identity, compatibility, conflict handling and backup logic stay independent. LAN is not a Drive API emulator. Suggested authenticated endpoints: GET /health; GET /v1/games/{gameId}/{format}/snapshots?cursor=...; PUT and GET /v1/games/{gameId}/{format}/payloads/{uuid}; PUT /v1/games/{gameId}/{format}/snapshots/{uuid}. Repeated identical PUT is idempotent; mismatched content at the same ID is a conflict. Verify hashes, ancestry and complete payload before publication. Keep manifests immutable and list all concurrent heads.
+
+### Client UI and behavior
+Settings > Cloud Save > Local Network: host address, pairing, Test connection, Manual/Auto/Off. Manual is default; pairing never transfers saves. Launcher Save Manager > Sync now, Upload, Download, status, history and conflicts. Leave existing Open Save Folder and in-game menus unchanged. Per-device and per-game overrides; no pull while game is running. Windows companion supports selecting the actual game's save folder and explicit format mapping; never assume PC-format and engine-native saves are interchangeable. Use existing PC export/import conversion when validated, otherwise keep separate format channels. No raw live folder mirroring.
+
+### Ordered milestones / gates
+1. Implement server plus integration tests using two independent clients; exercise no-internet LAN, immutable snapshots, bad token, corrupt hash, interrupted uploads, conflicts and server restart.
+2. Implement shared planner and mode tests; integrate Android and macOS first (Mac branch integration separate from existing work), then iOS/iPadOS and Windows helper. Use the same protocol fixtures across languages.
+3. Real LAN matrix: Android to MacBook, MacBook to iPad/iPhone, Windows to AliceHub and reverse (compatible game/format only). Use disposable Rance X test saves and verified round trips before production saves. Confirm Manual produces no transfers on launch, exit, reconnect or pairing; Auto only when explicitly enabled. Verify simultaneous offline play retains both versions, rollback, and unchanged existing iCloud sync.
+4. After LAN gates pass, implement GoogleDriveProvider and OAuth in the same client UI and test real Google authorization, pagination, token renewal and failures. Keep LAN available as a separate provider if desired; do not migrate or combine histories implicitly. Google OAuth configuration and device testing remain external prerequisites.
+
+Status: plan only. Server, pairing, client adapters and cross-device tests have not yet been implemented.
+
+## Scope (phase after LAN validation)
 Use a visible My Drive folder named AliceHub Saves. Android and Apple clients use the official Drive REST API v3 with OAuth and the narrow drive.file scope; create the folder from the app and persist the account-bound Drive folder ID. Do not use appDataFolder: Windows Drive for desktop cannot expose that space. The user authorizes the same Google account on each device once; credentials stay in Android Keystore-backed storage or Apple Keychain. Use platform-specific OAuth client registrations, system browser / supported Google authorization SDKs, and PKCE where supported. Do not embed confidential credentials or use a service account. Account switching must invalidate sync state, not merge accounts. OAuth client IDs and consent configuration must be supplied by the project maintainer.
 
 ## Integration
@@ -20,7 +43,7 @@ Use immutable snapshot files with UUID names and a manifest containing schema ve
 Persist last applied snapshot ID per account/game/format/device. If only one side changed from the common baseline, sync in the safe direction. If both changed, preserve both and ask user to choose or explicitly restore; if identical content, deduplicate logically. For first sync with unrelated nonempty saves, require a choice. Before applying any download, stage and verify, back up local data, ensure the engine is stopped and local state still matches, then atomically replace or roll back. Do not propagate deletions implicitly. Offline play is permitted; show pending status and retry later. No background execution guarantees on iOS.
 
 ## MVP UI
-Settings > Cloud Save > Google Drive > Connect / Disconnect / Sync now; per-game last successful sync, pending changes, conflict resolution and restore. Keep existing iCloud folder sync selectable and prevent simultaneous providers for the same game. Connecting a provider never enables automatic transfers.
+Settings > Cloud Save > Local Network or Google Drive > Connect / Disconnect; Save Manager > Sync now; per-game last successful sync, pending changes, conflict resolution and restore. Keep existing iCloud folder sync selectable and prevent simultaneous providers for the same game. Connecting a provider never enables automatic transfers.
 
 ## Sync mode policy (required)
 - Off: no cloud transfers; disconnect remains separate.

@@ -225,6 +225,7 @@ static int mod_state(const char *id)
 
 /* Reuse exactly the classic consent marker parser. No automatic consent. */
 extern bool hub_macos_online_consent(void);
+extern bool hub_macos_set_online_consent(bool enabled);
 typedef struct { const char *id, *title; } OnlineGame;
 #include "online_catalog.inc"
 static const OnlineGame *catalog_game(const char *id)
@@ -381,6 +382,16 @@ int hub_macos_cli(int argc, char **argv)
         (!strcmp(argv[1], "--macos-mod-local") && argc == 5) ||
         (!strcmp(argv[1], "--macos-mod-remove") && argc == 4)) return mod_command(argc, argv);
     if (!strcmp(argv[1], "--macos-online-catalog") && argc == 2) return online_catalog_json();
+    if (!strcmp(argv[1], "--macos-online-consent") && argc == 3) {
+        bool enable;
+        if (!strcmp(argv[2], "accept")) enable = true;
+        else if (!strcmp(argv[2], "disable")) enable = false;
+        else return fail("Invalid consent action");
+        /* Explicit user action only. Reuse the Classic consent storage. */
+        if (!hub_macos_set_online_consent(enable))
+            return fail("Could not save online access preference");
+        return online_catalog_json();
+    }
     if ((!strcmp(argv[1], "--macos-online-inspect") && argc == 3) ||
         (!strcmp(argv[1], "--macos-online-install") && argc == 5)) return online_command(argc, argv);
     if (!strcmp(argv[1], "--macos-library-json") && argc == 2) return library_json();

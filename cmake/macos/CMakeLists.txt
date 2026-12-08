@@ -105,6 +105,7 @@ add_custom_target(macos_app ALL
   COMMAND ${CMAKE_COMMAND} -E make_directory "${MAC_BIN}" "${MAC_RES}/system3/fonts"
     "${MAC_RES}/system3/mda" "${MAC_RES}/xsystem4/shaders" "${MAC_RES}/support"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/AliceHub-Info.plist" "${MAC_APP}/Contents/Info.plist"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${REPO_ROOT}/docs/online-download-terms.md" "${MAC_APP}/Contents/Resources/online-download-terms.md"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MAC_NATIVE_BIN}" "${MAC_BIN}/AliceHub"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:AliceHub>" "${MAC_BIN}/AliceHubClassic"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:xsystem4>" "${MAC_BIN}/xsystem4"

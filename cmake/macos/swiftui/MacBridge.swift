@@ -77,6 +77,7 @@ final class MacLibrary: ObservableObject {
     @Published private(set) var status = ""
     @Published var error: String?
     @Published private(set) var notice = ""
+    @Published private(set) var operationRevision = 0
     static var activeSession = false
 
     func refresh() {
@@ -109,7 +110,7 @@ final class MacLibrary: ObservableObject {
         guard !busy else { return }
         begin(message)
         Task {
-            defer { end(); NSApp.activate(ignoringOtherApps: true) }
+            defer { end(); operationRevision &+= 1; NSApp.activate(ignoringOtherApps: true) }
             do { _ = try await Task.detached { try MacBridge.run(args) }.value; notice = "Operation completed." }
             catch { self.error = error.localizedDescription }
             do { apply(try await Task.detached { try MacBridge.library() }.value) }

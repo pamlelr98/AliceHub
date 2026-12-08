@@ -323,6 +323,7 @@ static bool load_consent(void)
 
 #ifdef ALICEHUB_MACOS
 bool hub_macos_online_consent(void) { return load_consent(); }
+bool hub_macos_set_online_consent(bool enabled) { return save_consent(enabled); }
 #endif
 
 static void terms_draw(HubApp *app, size_t *focus, const HubGame *unused)

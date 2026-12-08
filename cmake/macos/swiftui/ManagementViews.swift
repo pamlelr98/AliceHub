@@ -317,6 +317,68 @@ private struct ModsPanel: View {
     }
 }
 
+// The complete upstream document is staged from docs/online-download-terms.md.
+// No network request or consent write happens just by showing this view.
+@MainActor
+private struct NativeOnlineTerms: View {
+    let theme: MacTheme
+    let busy: Bool
+    let agree: () -> Void
+    let decline: () -> Void
+    @State private var language = "English"
+    @State private var accepted = false
+    private let termsURL = URL(string: "https://github.com/TomorrowX6/AliceHub/blob/main/docs/online-download-terms.md")!
+
+    private var sections: [String: String] {
+        guard let url = Bundle.main.url(forResource: "online-download-terms", withExtension: "md"),
+              let document = try? String(contentsOf: url, encoding: .utf8) else { return [:] }
+        var result: [String: String] = [:]
+        for section in document.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n## ").dropFirst() {
+            let parts = section.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2 { result[String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)] = String(parts[1]) }
+        }
+        return result
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Online download terms", systemImage: "doc.text")
+                .font(.title3.bold())
+            Text("Online installation is optional. Only use this feature for works you have lawfully licensed, subject to the full terms below.")
+                .font(.callout).foregroundColor(.secondary)
+            HStack {
+                Picker("Language", selection: $language) {
+                    Text("English").tag("English")
+                    Text("简体中文").tag("简体中文")
+                    Text("日本語").tag("日本語")
+                }.frame(width: 230)
+                Spacer()
+                Link("View current terms on GitHub", destination: termsURL)
+            }
+            if let content = sections[language], !content.isEmpty {
+                ScrollView {
+                    Text(verbatim: content).font(.system(size: 13))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                }.frame(minHeight: 155)
+                 .modifier(HubPanel(theme: theme))
+                Toggle("I have read and agree to the full terms.", isOn: $accepted)
+                    .toggleStyle(.checkbox).disabled(busy)
+            } else {
+                Text("The bundled terms are unavailable. Rebuild the app with its resources, or use the original access settings.")
+                    .foregroundColor(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack {
+                Button("Decline") { decline() }.disabled(busy)
+                Spacer()
+                Button("Read & Agree") { agree() }
+                    .buttonStyle(HubActionStyle(theme: theme))
+                    .disabled(busy || !accepted || sections[language]?.isEmpty != false)
+            }
+        }
+        .onChange(of: language) { _ in accepted = false }
+    }
+}
+
 @MainActor
 private struct OnlinePanel: View {
     @ObservedObject var library: MacLibrary
@@ -327,68 +389,212 @@ private struct OnlinePanel: View {
     @State private var plan: InstallPlan?
     @State private var confirmation: ConfirmOperation?
     @State private var message = ""
+    @State private var showingTerms = false
+    @State private var pendingEntry: OnlineEntry?
+
+    private var enabled: Bool { catalog?.enabled == true }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(catalog?.enabled == true ? "Online access enabled" : "Online access disabled").font(.headline)
-                Spacer()
-                Button("Access & terms") { library.classic("online.access") }.disabled(library.busy)
-                Button("Refresh") { reload() }.disabled(library.busy)
-            }
-            if catalog?.enabled != true {
-                Text("Review the existing AliceHub online terms and enable access before downloading. Use only files you have the right to use.").font(.caption).foregroundColor(.secondary)
-            }
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundColor(.secondary)
-                TextField("Search catalog", text: $query).textFieldStyle(.plain)
-            }.padding(12).modifier(HubPanel(theme: theme, radius: 10))
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let selected = selected, let plan = plan {
-                        Text(selected.title).font(.title3.bold())
-                        Text(plan.conflict ? "Folder occupied — installation blocked" : plan.installed ? "Installed — update replaces edits/MODs" : "Not installed")
-                        Text("Remaining download: \(sizeText(plan.downloadBytes))")
-                        Text("Staging: \(sizeText(plan.stageBytes))" + (plan.archives ? " + archive expansion" : ""))
-                        Text("Available space: \(sizeText(plan.availableBytes))")
-                        Button(plan.installed ? "Review update" : "Review install") {
-                            confirmation = ConfirmOperation(title: plan.installed ? "Replace installed game?" : "Install game?", detail: plan.installed ? "This replaces mods and game edits. Separate saves are kept." : "Download and verify the reviewed game before installing.") {
-                                library.perform(["--macos-online-install", selected.id, plan.instanceID, plan.installed ? "update" : "new"], message: "Downloading and verifying…")
-                                self.plan = nil
-                            }
-                        }.disabled(library.busy || plan.conflict || catalog?.enabled != true)
-                        Divider()
-                    }
-                    ForEach((catalog?.games ?? []).filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }) { entry in
-                        HStack {
-                            Text(entry.title).font(.body)
-                            Spacer()
-                            Button("Review") { inspect(entry) }.disabled(library.busy || catalog?.enabled != true)
-                        }.padding(12).modifier(HubPanel(theme: theme, radius: 11))
-                    }
-                    if !message.isEmpty { Text(message).font(.callout).textSelection(.enabled) }
+        VStack(alignment: .leading, spacing: 12) {
+            if showingTerms {
+                NativeOnlineTerms(theme: theme, busy: library.busy,
+                    agree: { changeAccess(true) },
+                    decline: { showingTerms = false; pendingEntry = nil })
+            } else {
+                accessBanner
+                if let entry = selected, let review = plan {
+                    installReview(entry, review)
+                } else {
+                    catalogList
+                }
+                HStack {
+                    Text("Detailed transfer controls are still available in Classic.")
+                        .font(.caption).foregroundColor(.secondary)
+                    Spacer()
+                    Button("Classic download tasks") { library.classic("online.tasks") }.disabled(library.busy)
                 }
             }
-            Text("Native transfers currently show a busy indicator. Detailed pause, retry and task controls remain in the classic launcher.").font(.caption).foregroundColor(.secondary)
-            Button("Classic download tasks") { library.classic("online.tasks") }.disabled(library.busy)
+            if !message.isEmpty {
+                Label(message, systemImage: "info.circle")
+                    .font(.callout).textSelection(.enabled)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10).modifier(HubPanel(theme: theme, radius: 10))
+            }
         }
-        .task { reload() }
+        .task { await loadCatalog() }
+        // Reload after a classic window or a native installation closes.
+        // Requests themselves don't increment the revision, preventing a reload loop.
+        .onChange(of: library.operationRevision) { _ in
+            Task { await loadCatalog() }
+        }
         .alert(item: $confirmation) { item in
             Alert(title: Text(item.title), message: Text(item.detail),
                   primaryButton: .default(Text("Continue"), action: item.action), secondaryButton: .cancel())
         }
     }
-    private func reload() {
-        Task {
-            do { catalog = try await library.request(["--macos-online-catalog"], message: "Reading catalog…", as: OnlineCatalog.self); message = ""; plan = nil }
-            catch { message = error.localizedDescription }
+
+    private var accessBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: enabled ? "checkmark.shield" : "lock.shield")
+                .font(.system(size: 22, weight: .medium))
+                .foregroundColor(theme.primary).frame(width: 40, height: 40)
+                .background(theme.primary.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(catalog == nil ? "Online catalog" : enabled ? "Online access enabled" : "Online access is off")
+                    .font(.headline)
+                Text(enabled ? "Choose a game to review its download and storage requirements." :
+                     "Read and accept the terms to enable online downloads.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Spacer()
+            if enabled {
+                Menu {
+                    Link("Read terms", destination: URL(string: "https://github.com/TomorrowX6/AliceHub/blob/main/docs/online-download-terms.md")!)
+                    Button("Disable online access") {
+                        confirmation = ConfirmOperation(title: "Disable online access?",
+                            detail: "Local games and saves will not be removed.") { changeAccess(false) }
+                    }
+                    Button("Classic access settings") { library.classic("online.access") }
+                } label: { Label("Access", systemImage: "gearshape") }
+                .disabled(library.busy)
+            } else {
+                Button("Enable downloads") {
+                    pendingEntry = nil; message = ""; showingTerms = true
+                }.buttonStyle(HubActionStyle(theme: theme)).disabled(library.busy || catalog == nil)
+            }
+            Button { Task { await loadCatalog() } } label: { Image(systemName: "arrow.clockwise") }
+                .help("Refresh catalog").disabled(library.busy)
+        }.padding(12).modifier(HubPanel(theme: theme, radius: 12))
+    }
+
+    private var catalogList: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                TextField("Search games", text: $query).textFieldStyle(.plain)
+            }.padding(12).modifier(HubPanel(theme: theme, radius: 10))
+            let games = (catalog?.games ?? []).filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if catalog == nil {
+                        Text(library.busy ? "Loading catalog…" : "Catalog unavailable. Try Refresh.")
+                            .font(.callout).foregroundColor(.secondary).padding(20)
+                    } else if games.isEmpty {
+                        Text("No matching games").foregroundColor(.secondary).padding(20)
+                    }
+                    ForEach(games) { entry in
+                        HStack(spacing: 12) {
+                            Image(systemName: "gamecontroller").foregroundColor(theme.primary)
+                                .frame(width: 40, height: 40).background(theme.variant)
+                                .clipShape(RoundedRectangle(cornerRadius: 9))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(entry.title).font(.headline)
+                                Text("Available in catalog").font(.caption).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Button { beginDownload(entry) } label: {
+                                Label("Download", systemImage: "arrow.down")
+                            }.buttonStyle(HubActionStyle(theme: theme)).disabled(library.busy)
+                        }.padding(12).modifier(HubPanel(theme: theme, radius: 11))
+                    }
+                }
+            }
         }
     }
-    private func inspect(_ entry: OnlineEntry) {
+
+    private func installReview(_ entry: OnlineEntry, _ review: InstallPlan) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Button { selected = nil; plan = nil; message = "" } label: {
+                    Label("Back to catalog", systemImage: "chevron.left")
+                }.buttonStyle(.plain).foregroundColor(theme.primary).disabled(library.busy)
+                Text(entry.title).font(.title2.bold())
+                Text(review.conflict ? "Folder occupied — installation blocked" :
+                    review.installed ? "Installed — update replaces edits and MODs" : "Ready to install")
+                    .font(.callout).foregroundColor(review.conflict ? .orange : .secondary)
+                VStack(spacing: 12) {
+                    metric("Remaining download", sizeText(review.downloadBytes))
+                    Divider()
+                    metric("Staging space", sizeText(review.stageBytes) + (review.archives ? " + archive expansion" : ""))
+                    Divider()
+                    metric("Available space", sizeText(review.availableBytes))
+                }.padding(16).modifier(HubPanel(theme: theme))
+                if review.installed {
+                    Label("Back up your game modifications before updating. Separate saves are kept.", systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundColor(.orange)
+                }
+                Button {
+                    confirmation = ConfirmOperation(title: review.installed ? "Replace installed game?" : "Download & install?",
+                        detail: review.installed ? "This replaces mods and game edits. Separate saves are kept. Continue only if you have a lawful license." :
+                            "Download and verify this game, then install it. Continue only if you have a lawful license.") {
+                        library.perform(["--macos-online-install", entry.id, review.instanceID, review.installed ? "update" : "new"],
+                            message: "Downloading and verifying " + entry.title + "…")
+                        selected = nil; plan = nil; message = ""
+                    }
+                } label: {
+                    Label(review.installed ? "Download update" : "Download & install", systemImage: "arrow.down.circle.fill")
+                        .frame(maxWidth: .infinity)
+                }.buttonStyle(HubActionStyle(theme: theme))
+                 .disabled(library.busy || review.conflict || !enabled)
+            }.padding(4)
+        }
+    }
+
+    private func metric(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label).foregroundColor(.secondary)
+            Spacer()
+            Text(value).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+        }.font(.callout)
+    }
+
+    private func loadCatalog() async {
+        guard !library.busy else { return }
+        do {
+            catalog = try await library.request(["--macos-online-catalog"],
+                message: "Reading catalog…", as: OnlineCatalog.self)
+            message = ""
+            if !enabled { selected = nil; plan = nil }
+        } catch { message = error.localizedDescription }
+    }
+
+    private func beginDownload(_ entry: OnlineEntry) {
+        message = ""
+        if enabled {
+            Task { await inspect(entry) }
+        } else {
+            pendingEntry = entry
+            showingTerms = true
+        }
+    }
+
+    private func changeAccess(_ allow: Bool) {
+        guard !library.busy else { return }
         Task {
             do {
-                plan = try await library.request(["--macos-online-inspect", entry.id], message: "Checking install details…", as: InstallPlan.self)
-                selected = entry; message = ""
-            } catch { plan = nil; message = error.localizedDescription }
+                catalog = try await library.request(["--macos-online-consent", allow ? "accept" : "disable"],
+                    message: allow ? "Enabling downloads…" : "Disabling downloads…", as: OnlineCatalog.self)
+                showingTerms = false
+                message = ""
+                let entry = pendingEntry
+                pendingEntry = nil
+                selected = nil; plan = nil
+                // Only inspect the explicitly selected title; the download still requires
+                // a separate confirmation in the reviewed install screen.
+                if allow, enabled, let entry = entry { await inspect(entry) }
+            } catch { message = error.localizedDescription }
         }
+    }
+
+    private func inspect(_ entry: OnlineEntry) async {
+        guard !library.busy, enabled else { return }
+        selected = nil; plan = nil; message = ""
+        do {
+            plan = try await library.request(["--macos-online-inspect", entry.id],
+                message: "Checking " + entry.title + "…", as: InstallPlan.self)
+            selected = entry
+        } catch { message = error.localizedDescription }
     }
 }

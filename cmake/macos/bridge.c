@@ -80,7 +80,7 @@ static int library_json(void)
         if (!hub_game_path(hub_root(), game, path)) continue;
         cJSON *row = cJSON_CreateObject();
         if (!row) goto done;
-        if (!cJSON_AddItemToArray(games, row)) { cJSON_Delete(row); goto done; }
+        cJSON_AddItemToArray(games, row);
         if (!cJSON_AddStringToObject(row, "id", game->instance_id) ||
             !cJSON_AddStringToObject(row, "name", game->name) ||
             !cJSON_AddStringToObject(row, "engine", hub_engines[game->engine].id) ||
@@ -209,7 +209,8 @@ static int mod_state(const char *id)
             ModsInstalled installed = {0};
             bool readable = mods_installed(path, k, &installed);
             cJSON *row = cJSON_CreateObject();
-            if (!row || !cJSON_AddItemToArray(doc, row)) { cJSON_Delete(row); ok = false; break; }
+            if (!row) { ok = false; break; }
+            cJSON_AddItemToArray(doc, row);
             if (!cJSON_AddNumberToObject(row, "kind", k) ||
                 !cJSON_AddStringToObject(row, "title", mod_label(k)) ||
                 !cJSON_AddBoolToObject(row, "readable", readable) ||
@@ -253,7 +254,8 @@ static int online_catalog_json(void)
     if (!rows || !cJSON_AddBoolToObject(doc, "enabled", hub_macos_online_consent())) goto bad;
     for (size_t i = 0; i < sizeof(online_games) / sizeof(*online_games); ++i) {
         cJSON *row = cJSON_CreateObject();
-        if (!row || !cJSON_AddItemToArray(rows, row)) { cJSON_Delete(row); goto bad; }
+        if (!row) goto bad;
+        cJSON_AddItemToArray(rows, row);
         if (!cJSON_AddStringToObject(row, "id", online_games[i].id) ||
             !cJSON_AddStringToObject(row, "title", online_games[i].title)) goto bad;
     }
@@ -327,7 +329,8 @@ static int mod_command(int argc, char **argv)
             for (size_t i = 0; ok && i < catalog.count; ++i) {
                 ModsRelease *r = &catalog.rows[i];
                 cJSON *row = cJSON_CreateObject();
-                if (!row || !cJSON_AddItemToArray(rows, row)) { cJSON_Delete(row); ok = false; break; }
+                if (!row) { ok = false; break; }
+                cJSON_AddItemToArray(rows, row);
                 ok = cJSON_AddStringToObject(row, "sha", r->sha256) &&
                      cJSON_AddStringToObject(row, "version", r->version) &&
                      cJSON_AddStringToObject(row, "group", r->group) &&

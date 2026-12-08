@@ -1,5 +1,8 @@
 #include <SDL.h>
 #include <string>
+#ifdef ALICEHUB_MACOS
+#include "hub/platform.h"
+#endif
 #if defined(__ANDROID__) || defined(ALICEHUB_LINUX)
 #include <cstdlib>
 #endif
@@ -82,6 +85,14 @@ SDL_RWops *open_resource(const char *name, const char *type)
         if (SDL_RWops *rw = SDL_RWFromFile((env_path + type + "/" + name).c_str(), "rb"))
             return rw;
         if (SDL_RWops *rw = SDL_RWFromFile((env_path + "system3/" + type + "/" + name).c_str(), "rb"))
+            return rw;
+    }
+#endif
+#ifdef ALICEHUB_MACOS
+    char bundled[HUB_PATH_SIZE];
+    std::string relative = std::string("system3/") + type + "/" + name;
+    if (hub_asset_path(bundled, relative.c_str())) {
+        if (SDL_RWops *rw = SDL_RWFromFile(bundled, "rb"))
             return rw;
     }
 #endif

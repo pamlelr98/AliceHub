@@ -25,6 +25,9 @@
 #include <string.h>
 #include <errno.h>
 #include <limits.h>
+#ifdef ALICEHUB_MACOS
+#include "hub/platform.h"
+#endif
 #if defined(ALICEHUB_CONTROLS) || defined(__SWITCH__)
 #include "hub/controller_runtime.h"
 #endif
@@ -1120,7 +1123,14 @@ static GLchar *read_shader_file(const char *path)
 			snprintf(full_path, PATH_MAX, XSYS4_DATA_DIR "/%s", path);
 			source = SDL_LoadFile(full_path, NULL);
 		}
-#ifdef ALICEHUB_LINUX
+#ifdef ALICEHUB_MACOS
+		if (!source) {
+			char relative[HUB_PATH_SIZE];
+			int n = snprintf(relative, sizeof(relative), "xsystem4/%s", path);
+			if (n > 0 && (size_t)n < sizeof(relative) && hub_asset_path(full_path, relative))
+				source = SDL_LoadFile(full_path, NULL);
+		}
+#elif defined(ALICEHUB_LINUX)
 		if (!source) {
 			char *base = SDL_GetBasePath();
 			if (base) {
@@ -1378,7 +1388,10 @@ static GLuint create_job_vao(GLuint vbo, GLuint ibo)
 
 static int gl_initialize(void)
 {
-#ifdef USE_GLES
+#if defined(ALICEHUB_MACOS)
+	NOTICE("OpenGL driver: vendor=%s renderer=%s version=%s", glGetString(GL_VENDOR),
+		glGetString(GL_RENDERER), glGetString(GL_VERSION));
+#elif defined(USE_GLES)
 #ifdef __ANDROID__
 	__android_log_print(ANDROID_LOG_INFO, "libsys4", "GLES driver: vendor=%s renderer=%s version=%s",
 		glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION));

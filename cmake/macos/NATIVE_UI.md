@@ -1,14 +1,14 @@
 # Native macOS SwiftUI launcher (iPad-inspired)
 
-User decision: adapt the iPad interface for macOS instead of retaining the Switch-style SDL grid as default. This is source implementation, not a verified build.
+AliceHub adapts the iPad interface for macOS and opens the SwiftUI library by default.
 
 ## Architecture and coverage
 - Default executable Contents/MacOS/AliceHub: SwiftUI + AppKit.
 - Existing SDL2 launcher/backend: Contents/MacOS/AliceHubClassic. All three engines remain separate processes.
 - C bridge uses existing library scanner, stable game instance IDs, path/save resolution, launch routine and transaction checks. JSON schema 1. No shell execution or alternate game database.
-- The redesigned native library uses responsive 196-point cover cards, a compact list mode, sidebar counts, artwork, search, sort, favorites, engine filters and a cover-led detail page. A shared surface/button style connects the launcher and management sheets. Artwork preserves aspect ratio; colors support light/dark and custom accent contrast. Six built-in iPad theme palettes, custom accent, and system/light/dark appearance. Native preferences are separate from classic settings.
-- Classic screens are still used for advanced options, online consent and detailed task controls. Close the classic window to return; the native UI refreshes after the child exits. Do not run independent managers against the same library concurrently.
-- Follow-up implementation: native NSOpenPanel and single-file/folder drag-and-drop, save manager with backend import/export/backup/restore/sync, MOD categories/local archive/online release/install/remove, and online catalog with review/install. These use existing C services and a per-library process lock. Online consent is still managed in the original screen. Native transfer status is indeterminate; detailed pause/retry/cancel controls remain in classic. No local build or runtime verification yet. UIKit-dependent services are not compiled.
+- The native library uses responsive cover cards, a compact list, sidebar counts, favorites, search, sorting, engine filters and a cover-led detail view. The launcher and management sheets share surfaces and button styles. The library keeps artwork aspect ratios and supports built-in and custom themes in light and dark appearance.
+- Native management includes a file picker and single-file or folder drag-and-drop, save import/export/backup/restore/sync, MOD releases and archive installation/removal, and online catalog review and installation. These use the C backend and a per-library process lock.
+- Classic handles online consent, advanced game and save tools, and detailed download controls. The native library refreshes when the Classic window closes.
 
 ## Local Codex next steps
 1. Upstream snapshot 24a05ff662e9e77888362f557aa2e29a937839e9 is already integrated by merge commit 0b0229d018782709a3cf2917334527a4b0da90eb. Fetch and check ancestry before any further merge. Keep upstream model and launch semantics. Verify bridge APIs, cJSON link, SDK SwiftUI availability and actual C/Swift builds on M1 Pro.
@@ -17,4 +17,4 @@ User decision: adapt the iPad interface for macOS instead of retaining the Switc
 4. Validate new management screens and operations, including drag/drop, confirmation, rollback, online consent, exact review target and process lock. Add live byte progress, safe cancellation/resume, native terms screen and advanced save editor, then accessibility and localization. Preserve classic fallback. Review custom theme contrast and image cache invalidation.
 5. Finish standalone packaging, real game verification and all acceptance gates in CODEX_HANDOFF.md.
 
-No macOS compile, UI screenshot, real game run or smoke-test execution was available when this was authored. Verify the redesigned cover/list layouts at narrow and wide window sizes, long Japanese/Vietnamese titles, all appearance palettes, keyboard and VoiceOver navigation, and the save/MOD/catalog sheets. Report actual test results, not assumptions.
+The native management build and bridge smoke tests passed on Apple M5 with macOS 26.5.1 and SDK 26.5. The bridge imported the System 3.5 scenario ZIP, prepared its save folders and returned its MOD state in an isolated library. The redesigned launcher displayed a Vietnamese and Japanese fixture title, switched from grid to list, and opened game details and the save manager. Window resizing, all themes, keyboard and VoiceOver navigation, and the MOD and catalog sheets remain to be checked against the redesign. See [CODEX_HANDOFF.md](CODEX_HANDOFF.md) for build and test results.

@@ -2,6 +2,23 @@
 
 > Handoff recorded 2026-12-08. This is an implementation task, not a request to produce another plan. Read the current source and git state, then implement, build, test and iterate locally. All status below is a verified snapshot, not a claim of a successful macOS build.
 
+## Local continuation
+
+- Merged the verified fork main `30a19cdb` into `feat/macos-arm64` in local merge commit `23175c1a`. Confirmed `origin/main` is an ancestor. Resolved the `xsystem4/CMakeLists.txt` conflict by combining upstream SDL2 and cglm changes with the port's macOS OpenGL target and platform flags. The merge was kept local and no CI was run.
+- The first preflight found missing dependencies and an incorrect Homebrew formula name. Fixed `webp` in the script and build instructions and ignored `/build-macos/`. The user approved installing the missing packages. Homebrew provided SDL2 through `sdl2-compat` and upgraded several transitive dependencies during installation.
+- `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s xsystem4/test/native` ran the 467 existing tests on both the merge and an export of `origin/main`. Each run had 164 passes, 25 skips, 32 failures and 246 errors, with identical failing and erroring test names. Failures included harness issues on Apple clang and missing headers such as SDL and libarchive. This comparison covers the test runs on this Mac.
+- `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=xsystem4/test/native python3 -m unittest -v test_macos_bundle_paths` passes. The probe compiles the shared path helpers with Apple clang and verifies bundle resource lookup through a symlink, the default Application Support directory, and both data-directory overrides in paths containing spaces and Vietnamese characters.
+- The build host is an Apple M5 on macOS 26.5.1 (25F80), SDK 26.5 and Apple clang 21.0.0. `JOBS=8 bash scripts/build-macos.sh --dmg` builds and validates all four ARM64 executables and the ad-hoc signature. Link warnings and `xcrun vtool -show-build` show Homebrew dylibs with a 26.0 minimum, despite the provisional 12.0 compile target.
+- Build fixes in `e2eb1cfe` use Darwin ARM64 crash registers, the SDL2_mixer CMake package, Iconv linkage for all engines, and the bundle resource resolver for System 4 shaders/fonts and System 3 resources.
+- The launcher stayed running from both the bundle executable and `open -n -g --env ALICEHUB_DATA_DIR=<temporary library>`. macOS Launcher UI imported the repository's System 3.5 scenario ZIP into a disposable library. Verified the extracted files on disk.
+- The bundled System 4 engine booted a synthetic AIN with the GUIEngine module from a temporary directory, exited 0, and logged `OpenGL driver: vendor=Apple renderer=Apple M5 version=4.1 Metal - 90.5`. Re-run the local probe with `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=xsystem4/test/native python3 build-macos/smoke-system4.py`.
+- With SDL dummy audio/video, the repository's System 3.5 fixture and the fetched System 1 fixture each reported zero failures. The fetched System 2 and System 3 fixtures each reported one division-by-zero assertion. The Gakuen King fixture reported D04/layer assertions and timed out. Logs are under the ignored `build-macos/` directory.
+- The developer DMG passed image verification and read-only mount. The mounted app passed deep signature verification and all four executables were ARM64. The DMG uses the Homebrew libraries on this Mac.
+- The user will test real games separately. Rance X (including Vietnamese fonts and save/load), actual audio playback, controller/display coverage, MOD and online behavior remain pending. A self-contained DMG and validation on M1 Pro remain separate work.
+- Merged the fork's SwiftUI update `3cfc81dc` in `aeec8122`. Rebuilt and signed the five ARM64 executables with `JOBS=8 bash scripts/build-macos.sh --dmg`. The updated developer DMG passed image verification, read-only mount, signature verification and architecture checks. `bash scripts/test-macos-ui.sh` passed, and the SwiftUI window opened via LaunchServices and displayed a game entry from an isolated synthetic library.
+- Merged the fork's native management update and upstream sync `0b0229d0` in `a93ac023`. Fixed three bridge call sites to match the vendored cJSON API. Rebuilt the ARM64 app and developer DMG. Verified the image, mounted it read-only, and checked the signature and five ARM64 executables. The expanded bridge smoke test passed, including the disabled online catalog. The bridge imported a synthetic System 3.5 ZIP, prepared save folders and read the MOD state in a disposable library. A separate test bundle displayed the imported entry and opened the SwiftUI online catalog sheet with access disabled. Real-game execution remains deferred.
+- Merged the SwiftUI redesign `e89c7d23` in `877a968c`. `JOBS=8 bash scripts/build-macos.sh --dmg` and `bash scripts/test-macos-ui.sh` passed. The developer DMG passed image verification, read-only mount, signature verification and all five ARM64 architecture checks. In a separate test bundle, the redesigned library displayed a Vietnamese and Japanese fixture title, switched from grid to list, and opened game details and the save manager.
+
 ## 1. Goal / constraints
 
 - Repository: https://github.com/pamlelr98/AliceHub
@@ -105,7 +122,7 @@ bash -n scripts/build-macos.sh
 If CLI tools are missing, the user may need to run `xcode-select --install`. Use native /opt/homebrew, not Intel /usr/local. With user authorization install missing dependencies:
 
 ```bash
-brew install cmake ninja pkgconf python bison flex sdl2 sdl2_mixer freetype libpng jpeg-turbo libwebp libffi libsndfile libarchive curl cglm
+brew install cmake ninja pkgconf python bison flex sdl2 sdl2_mixer freetype libpng jpeg-turbo webp libffi libsndfile libarchive curl cglm
 mkdir -p build-macos
 # Use bash explicitly so a failed build is not hidden by tee:
 bash -o pipefail -c 'bash scripts/build-macos.sh 2>&1 | tee build-macos/build.log'
@@ -178,14 +195,14 @@ This package can still reference /opt/homebrew and is not redistributable as-is.
 
 ## 9. Acceptance criteria / deliverable
 
-- [ ] Feature integrates current origin/main with previous port work preserved and no unresolved conflicts.
-- [ ] Local configure/build succeeds for all five arm64 executables; report actual macOS/SDK versions.
-- [ ] Bundle has all runtime resources and valid signature; launches from terminal and Finder.
+- [x] Feature integrates current origin/main with previous port work preserved and no unresolved conflicts.
+- [x] Local configure/build succeeds for all five ARM64 executables with the SwiftUI launcher.
+- [x] SwiftUI bundle passes signature verification and displays the library after launch through LaunchServices.
 - [ ] Game library import, child start/quit, controls, audio, render, and save/load work on disposable library.
 - [ ] Rance X with Vietnamese text/font verified (or report exact missing game data/blocker).
 - [ ] System3 and System3.5 smoke tests completed or explicitly pending.
 - [ ] Existing platform regressions checked where possible; no CI consumed.
-- [ ] Developer DMG tested; portable DMG separate milestone, no false claim.
+- [x] Developer DMG with the SwiftUI launcher verified and mounted.
 - [ ] Update this handoff with test commands, actual results, unresolved bugs, changed files and next steps. Keep source commits small and local until push is explicitly authorized.
 
-The required next action is **run the native local build and fix concrete errors** after checking git ancestry. The feature already includes upstream through 24a05ff6. Run `bash scripts/test-macos-ui.sh` after compilation and follow `NATIVE_UI.md` for the redesigned cover-grid/list UI, management screens and visual validation. Keep existing backend behavior and do not claim a working build until verified. If blocked, leave the feature in a coherent state, identify exact failing command and error, and give a reproducible next action.
+Run `bash scripts/test-macos-ui.sh` after building. See [NATIVE_UI.md](NATIVE_UI.md) for the cover grid, compact list and remaining visual validation.

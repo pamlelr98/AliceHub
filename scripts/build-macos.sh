@@ -21,7 +21,7 @@ if [[ "$BREW_PREFIX" != /opt/homebrew ]]; then
   exit 1
 fi
 
-deps=(cmake ninja pkgconf python bison flex sdl2 sdl2_mixer freetype libpng jpeg-turbo libwebp libffi libsndfile libarchive curl cglm)
+deps=(cmake ninja pkgconf python bison flex sdl2 sdl2_mixer freetype libpng jpeg-turbo webp libffi libsndfile libarchive curl cglm)
 missing=()
 for dep in "${deps[@]}"; do
   if ! brew list --versions "$dep" >/dev/null 2>&1; then missing+=("$dep"); fi
@@ -35,7 +35,7 @@ fi
 
 export PATH="$BREW_PREFIX/opt/bison/bin:$BREW_PREFIX/opt/flex/bin:$BREW_PREFIX/bin:$PATH"
 prefixes="$BREW_PREFIX"
-for dep in sdl2 sdl2_mixer freetype libpng jpeg-turbo libwebp libffi libsndfile libarchive curl cglm; do
+for dep in sdl2 sdl2_mixer freetype libpng jpeg-turbo webp libffi libsndfile libarchive curl cglm; do
   prefix="$(brew --prefix "$dep")"
   prefixes="$prefixes;$prefix"
   export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$prefix/share/pkgconfig:${PKG_CONFIG_PATH:-}"

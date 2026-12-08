@@ -34,7 +34,10 @@
 #include <signal.h>
 #if !defined(__SWITCH__)
 #define HAVE_POSIX_CRASH_HANDLER
-#ifndef ALICEHUB_IOS
+#if defined(ALICEHUB_MACOS)
+#include <mach/arm/thread_status.h>
+#include <sys/ucontext.h>
+#elif !defined(ALICEHUB_IOS)
 #include <ucontext.h>
 #endif
 #include <dlfcn.h>
@@ -1302,7 +1305,20 @@ static void write_crash_report(const char *kind, const char *msg, int sig,
 #ifndef ALICEHUB_IOS
 		ucontext_t *uc = (ucontext_t *)ucontext_ptr;
 		if (uc) {
-#if defined(__aarch64__)
+#if defined(ALICEHUB_MACOS)
+			if (uc->uc_mcontext) {
+				arm_thread_state64_t state = uc->uc_mcontext->__ss;
+				cbuf_puts(crash_report_buf, cap, &off, "Registers   : PC=0x");
+				cbuf_put_hex(crash_report_buf, cap, &off, arm_thread_state64_get_pc(state), 16);
+				cbuf_puts(crash_report_buf, cap, &off, " LR=0x");
+				cbuf_put_hex(crash_report_buf, cap, &off, arm_thread_state64_get_lr(state), 16);
+				cbuf_puts(crash_report_buf, cap, &off, " SP=0x");
+				cbuf_put_hex(crash_report_buf, cap, &off, arm_thread_state64_get_sp(state), 16);
+				cbuf_puts(crash_report_buf, cap, &off, " FP=0x");
+				cbuf_put_hex(crash_report_buf, cap, &off, arm_thread_state64_get_fp(state), 16);
+				cbuf_puts(crash_report_buf, cap, &off, "\n");
+			}
+#elif defined(__aarch64__)
 			cbuf_puts(crash_report_buf, cap, &off, "Registers   : PC=0x");
 			cbuf_put_hex(crash_report_buf, cap, &off, (uint64_t)uc->uc_mcontext.pc, 16);
 			cbuf_puts(crash_report_buf, cap, &off, " LR=0x");

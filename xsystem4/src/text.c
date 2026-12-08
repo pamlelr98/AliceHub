@@ -30,6 +30,9 @@
 
 #include "gfx/gfx.h"
 #include "gfx/font.h"
+#ifdef ALICEHUB_MACOS
+#include "hub/platform.h"
+#endif
 #ifdef __ANDROID__
 #include <jni.h>
 #endif
@@ -101,6 +104,14 @@ static struct font *load_bundled_font(const char *rel_path)
 	n = snprintf(path, sizeof(path), "sdmc:/switch/alicehub/assets/%s", rel_path);
 	if (n > 0 && (size_t)n < sizeof(path)) {
 		struct font *font = ft_font_load(path);
+		if (font)
+			return font;
+	}
+#endif
+#ifdef ALICEHUB_MACOS
+	char bundled[HUB_PATH_SIZE];
+	if (hub_asset_path(bundled, rel_path)) {
+		struct font *font = ft_font_load(bundled);
 		if (font)
 			return font;
 	}

@@ -457,7 +457,7 @@ const char *hub_platform_name(void)
 
 const char *hub_storage_label(void)
 {
-    return "Local storage";
+    return hub_tr("本地存储", "ローカルストレージ", "Local storage");
 }
 
 bool hub_socket_acquire(void)
@@ -583,20 +583,98 @@ bool hub_open_url(const char *url)
     return url && *url && SDL_OpenURL(url) == 0;
 }
 
-int hub_system_language(void)
+static bool locale_tag_matches(const char *s, size_t len, const char *tag)
+{
+    size_t tlen = strlen(tag);
+    if (len < tlen || strncasecmp(s, tag, tlen) != 0)
+        return false;
+    if (len == tlen)
+        return true;
+    char next = s[tlen];
+    return next == '_' || next == '-' || next == '.' || next == '@';
+}
+
+/* Returns 2 = ZH, 1 = JA, 0 = explicit EN, -2 = unsupported explicit language, -1 = empty/C/POSIX. */
+static int parse_locale_token(const char *s, size_t len)
+{
+    while (len > 0 && (*s == ' ' || *s == '\t')) {
+        ++s;
+        --len;
+    }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t'))
+        --len;
+    if (len == 0)
+        return -1;
+    if (locale_tag_matches(s, len, "C") || locale_tag_matches(s, len, "POSIX"))
+        return -1;
+    if (locale_tag_matches(s, len, "zh"))
+        return 2;
+    if (locale_tag_matches(s, len, "ja"))
+        return 1;
+    if (locale_tag_matches(s, len, "en"))
+        return 0;
+    return -2;
+}
+
+static bool is_strict_c_locale(const char *val)
+{
+    if (!val)
+        return false;
+    while (*val == ' ' || *val == '\t')
+        ++val;
+    size_t len = strlen(val);
+    while (len > 0 && (val[len - 1] == ' ' || val[len - 1] == '\t'))
+        --len;
+    return (len == 1 && (val[0] == 'C' || val[0] == 'c')) ||
+           (len == 5 && strncasecmp(val, "POSIX", 5) == 0);
+}
+
+static const char *effective_message_locale(void)
 {
     const char *vars[] = {"LC_ALL", "LC_MESSAGES", "LANG"};
     for (size_t i = 0; i < sizeof(vars) / sizeof(*vars); ++i) {
         const char *val = getenv(vars[i]);
+        if (val && *val)
+            return val;
+    }
+    return NULL;
+}
+
+int hub_system_language(void)
+{
+    /* GNU gettext disables translations when the effective message locale is strict C/POSIX. */
+    if (is_strict_c_locale(effective_message_locale()))
+        return 0;
+
+    const char *language = getenv("LANGUAGE");
+    if (language && *language) {
+        bool saw_explicit = false;
+        const char *p = language;
+        while (*p) {
+            const char *colon = strchr(p, ':');
+            size_t len = colon ? (size_t)(colon - p) : strlen(p);
+            int parsed = parse_locale_token(p, len);
+            if (parsed >= 0)
+                return parsed;
+            if (parsed == -2)
+                saw_explicit = true;
+            if (!colon)
+                break;
+            p = colon + 1;
+        }
+        if (saw_explicit)
+            return 0;
+    }
+    const char *vars[] = {"LC_ALL", "LC_MESSAGES", "LANG", "LC_CTYPE"};
+    for (size_t i = 0; i < sizeof(vars) / sizeof(*vars); ++i) {
+        const char *val = getenv(vars[i]);
         if (!val || !*val)
             continue;
-        if (strncasecmp(val, "ja", 2) == 0)
-            return 1;
-        if (strncasecmp(val, "zh", 2) == 0)
-            return 2;
-        if (strncasecmp(val, "C", 1) == 0 || strncasecmp(val, "POSIX", 5) == 0)
-            continue;
-        return 0;
+        int parsed = parse_locale_token(val, strlen(val));
+        if (parsed >= 0)
+            return parsed;
+        if (parsed == -2)
+            return 0;
     }
     return 0;
 }
@@ -1017,6 +1095,52 @@ typedef struct {
     const char *value; /* NULL means unset */
 } EnvOverride;
 
+/* Strip Steam's gameoverlayrenderer.so entries from LD_PRELOAD while preserving
+ * any other preload libraries (glibc ld.so splits LD_PRELOAD on ':' and spaces).
+ * Steam's overlay hooks GLX/EGL and can SIGSEGV on native OpenGL ES 3.0 contexts
+ * (xsystem4 on Steam Deck Gaming Mode, where Gamescope provides the overlay). */
+static bool strip_steam_overlay_preload(const char *preload, char *out, size_t cap)
+{
+    if (!out || !cap)
+        return false;
+    out[0] = '\0';
+    if (!preload || !*preload)
+        return false;
+    bool removed = false;
+    size_t pos = 0;
+    const char *p = preload;
+    while (*p) {
+        while (*p == ':' || *p == ' ' || *p == '\t')
+            ++p;
+        if (!*p)
+            break;
+        const char *start = p;
+        while (*p && *p != ':' && *p != ' ' && *p != '\t')
+            ++p;
+        size_t len = (size_t)(p - start);
+        const char *base = start;
+        for (size_t i = 0; i < len; ++i) {
+            if (start[i] == '/')
+                base = start + i + 1;
+        }
+        size_t base_len = (size_t)((start + len) - base);
+        if (base_len == strlen("gameoverlayrenderer.so") &&
+            memcmp(base, "gameoverlayrenderer.so", base_len) == 0) {
+            removed = true;
+            continue;
+        }
+        size_t need = (pos ? 1u : 0u) + len;
+        if (pos + need >= cap)
+            continue;
+        if (pos)
+            out[pos++] = ':';
+        memcpy(out + pos, start, len);
+        pos += len;
+        out[pos] = '\0';
+    }
+    return removed;
+}
+
 static char **build_child_envp(const EnvOverride *overrides, size_t count)
 {
     size_t existing = 0;
@@ -1153,6 +1277,17 @@ bool hub_launch_game(HubApp *app, const HubGame *game, char error[160])
     const char *mod_game = game->engine == HUB_XSYSTEM35
         ? resolve_xsystem35_modifier_game(game_dir, mod_game_buf) : NULL;
 
+    char filtered_preload[4096] = {0};
+    bool override_preload = false;
+    if (game->engine == HUB_XSYSTEM4) {
+        const char *keep_overlay = getenv("ALICEHUB_KEEP_STEAM_OVERLAY");
+        if (!keep_overlay || strcmp(keep_overlay, "1") != 0) {
+            const char *cur_preload = getenv("LD_PRELOAD");
+            if (cur_preload && strip_steam_overlay_preload(cur_preload, filtered_preload, sizeof(filtered_preload)))
+                override_preload = true;
+        }
+    }
+
     const char *asset_dir = hub_asset_base_dir();
     const EnvOverride overrides[] = {
         {"ALICEHUB_ROOT", hub_root()},
@@ -1171,8 +1306,10 @@ bool hub_launch_game(HubApp *app, const HubGame *game, char error[160])
         {"XSYSTEM35_FONT_FALLBACK", optional_asset(xs35_fallback, "fonts/HanaMinA.ttf", "fonts/HanaMinA.ttf.gz")},
         {"XSYSTEM35_MODIFIER_GAME", (mod_game && *mod_game) ? mod_game : NULL},
         {"ALICEHUB_SYSTEM3_DATA_DIR", asset_dir},
+        {"LD_PRELOAD", filtered_preload[0] ? filtered_preload : NULL},
     };
-    char **child_envp = build_child_envp(overrides, sizeof(overrides) / sizeof(*overrides));
+    size_t override_count = sizeof(overrides) / sizeof(*overrides) - (override_preload ? 0u : 1u);
+    char **child_envp = build_child_envp(overrides, override_count);
     if (!child_envp) {
         snprintf(error, 160, "Out of memory preparing engine environment");
         return false;

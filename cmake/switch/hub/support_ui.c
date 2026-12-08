@@ -6,14 +6,12 @@
 #include <string.h>
 #include <sys/stat.h>
 
-enum { ENGLISH, CHINESE, JAPANESE };
-static int language;
 static SupportText document;
 static const char *document_title;
 
 const char *support_tr(const char *zh, const char *ja, const char *en)
 {
-    return language == CHINESE ? zh : language == JAPANESE ? ja : en;
+    return hub_tr(zh, ja, en);
 }
 
 static const char *select_hint(void)
@@ -283,6 +281,7 @@ static const char *const links[] = {
     "https://github.com/TomorrowX6/AliceHub",
     "https://github.com/TomorrowX6/AliceHub/issues",
     "https://t.me/alicehub_xyz",
+    "https://discord.gg/YfSPQUaAZB",
 };
 
 static void links_draw(HubApp *app, size_t *focus, const HubGame *game)
@@ -292,6 +291,7 @@ static void links_draw(HubApp *app, size_t *focus, const HubGame *game)
         {links[0], "GitHub"},
         {links[1], support_tr("反馈问题", "問題を報告", "Report an issue")},
         {links[2], "Telegram"},
+        {links[3], "Discord"},
         {support_tr("QQ交流群", "QQ交流グループ", "QQ Group"), "383917628"},
     };
     if (*focus >= COUNT(rows))
@@ -381,8 +381,6 @@ static bool logs_input(HubApp *app, size_t *focus, const HubGame *game, HubInput
 
 void hub_register_support(HubApp *app)
 {
-    int sys_lang = hub_system_language();
-    language = sys_lang == 2 ? CHINESE : sys_lang == 1 ? JAPANESE : ENGLISH;
     static const HubScreen screens[] = {
         {"support.document", document_draw, document_input},
         {"support.manual", manual_draw, manual_input},
@@ -392,16 +390,12 @@ void hub_register_support(HubApp *app)
     };
     for (size_t i = 0; i < COUNT(screens); i++)
         hub_register_screen(app, &screens[i]);
-    static HubActionEntry entries[] = {
-        {.screen_id = "support.manual", .available = manual_available},
-        {.screen_id = "support.licenses"},
-        {.screen_id = "support.links"},
-        {.screen_id = "support.logs"},
+    static const HubActionEntry entries[] = {
+        {.screen_id = "support.manual", .available = manual_available, .label_fn = manual_title},
+        {.screen_id = "support.licenses", .label_fn = licenses_title},
+        {.screen_id = "support.links", .label_fn = links_title},
+        {.screen_id = "support.logs", .label_fn = logs_title},
     };
-    entries[0].label = manual_title();
-    entries[1].label = licenses_title();
-    entries[2].label = links_title();
-    entries[3].label = logs_title();
     hub_register_action(app, HUB_DETAIL_ACTION, &entries[0]);
     support_register_storage(app);
     hub_register_action(app, HUB_SETTING_ENTRY, &entries[3]);

@@ -89,6 +89,8 @@ struct sound_motion {
 	bool played;
 };
 
+TAILQ_HEAD(sound_motion_list, sound_motion);
+
 struct parts_text_char {
 	Texture t;
 	Texture t_edge;
@@ -702,6 +704,8 @@ struct parts_controller_stack {
 	int active;  // stack index or PARTS_CONTROLLER_SYSTEM_OVERLAY
 	int ids[PARTS_CONTROLLER_STACK_MAX];
 	int overlay_id;
+	int input_roots[PARTS_CONTROLLER_STACK_MAX];
+	int overlay_input_root;
 };
 extern bool parts_multi_controller;
 
@@ -778,6 +782,7 @@ extern float parts_message_window_alpha_rate;
 
 // for save.c
 struct page;
+bool PE_SavePartsNative(int parts_no, struct page **buffer);
 bool PE_LoadPartsNative(int parts_no, struct page **buffer);
 void parts_list_resort(struct parts *parts);
 void parts_component_dirty(struct parts *parts);
@@ -881,6 +886,9 @@ void parts_render(struct parts *parts);
 void parts_render_family(struct parts *parts);
 
 // motion.c
+typedef void (*parts_motion_save_snapshot_t)(bool *is_motion_out, int *t_out, int *end_t_out,
+		const struct parts_motion_list **global_out, const struct sound_motion_list **sounds_out);
+extern parts_motion_save_snapshot_t parts_motion_save_snapshot_fn;
 void parts_clear_motion(struct parts *parts);
 void parts_motion_end_session(void);
 void parts_motion_restore_state(bool active, int t, int end_t);
@@ -955,6 +963,7 @@ bool parts_flash_seek(struct parts_flash *f, int frame);
 // flat.c
 void parts_flat_free(struct parts_flat *f);
 void parts_flat_cache_clear(void);
+void parts_flat_evict_idle_all(void);
 void parts_flat_set_idle_limit(int max_idle);
 void parts_flat_set_idle_vram_budget(size_t max_bytes);
 bool parts_flat_load(struct parts *parts, struct parts_flat *f, struct string *filename);

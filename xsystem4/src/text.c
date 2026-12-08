@@ -30,6 +30,9 @@
 
 #include "gfx/gfx.h"
 #include "gfx/font.h"
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
 #ifdef ALICEHUB_IOS
 #include "sact.h"
 #endif
@@ -58,6 +61,13 @@ struct font *font_fnl[MAX_FNL_FONTS] = {0};
 
 // Controls whether edge widths are taken into account during text layout.
 bool gfx_text_advance_edges = false;
+
+// Set when a font picked by the user (--font-gothic/--font-mincho) loaded or
+// failed to load. Queried by the Android UI (cross-thread) so it can tell the
+// player whether the chosen font is actually in use, and checked before
+// substituting .fnl bitmap fonts.
+static bool user_font_loaded[2] = { false, false };
+static bool user_font_failed = false;
 
 #ifdef __SWITCH__
 extern struct font *ft_font_load_switch_shared(bool prefer_sc);
@@ -135,9 +145,43 @@ static struct font *load_font(enum font_face type)
 
 	struct font *font;
 	bool use_sc_fonts = sys4_text_is_gbk || sys4_has_mai_word_table();
+	user_font_loaded[type] = false;
 	// user specified font
-	if (config.font_paths[type] && (font = ft_font_load(config.font_paths[type])))
+	if (config.font_paths[type] && (font = ft_font_load(config.font_paths[type]))) {
+		user_font_loaded[type] = true;
+#ifdef __ANDROID__
+		// The picked font may not cover every glyph the game uses (kana, CJK
+		// punctuation, symbols); fall back to a system CJK or bundled face for
+		// missing codepoints instead of rendering blanks.
+		struct font *fallback = NULL;
+		if (type == FONT_MINCHO) {
+			for (size_t i = 0; i < sizeof(gbk_mincho_paths) / sizeof(gbk_mincho_paths[0]); i++) {
+				if (!strcmp(gbk_mincho_paths[i], config.font_paths[type]))
+					continue;
+				if ((fallback = ft_font_load(gbk_mincho_paths[i])))
+					break;
+			}
+		}
+		if (!fallback) {
+			for (size_t i = 0; i < sizeof(gbk_gothic_paths) / sizeof(gbk_gothic_paths[0]); i++) {
+				if (!strcmp(gbk_gothic_paths[i], config.font_paths[type]))
+					continue;
+				if ((fallback = ft_font_load(gbk_gothic_paths[i])))
+					break;
+			}
+		}
+		if (!fallback)
+			fallback = load_bundled_font(local_font_paths[type]);
+		if (fallback)
+			ft_font_set_fallback(font, fallback);
+#endif
 		return font;
+	}
+	if (config.font_paths[type]) {
+		// The user picked this font but FreeType could not open it; the engine keeps
+		// going with its built-in font instead of showing no text at all.
+		__atomic_store_n(&user_font_failed, true, __ATOMIC_RELEASE);
+	}
 #if defined(ALICEHUB_IOS) || defined(ALICEHUB_LINUX)
 	// platform default set by the launcher
 	const char *env_font = getenv(default_font_env[use_sc_fonts][type]);
@@ -211,7 +255,10 @@ static uint32_t read_le32(const uint8_t *p)
 
 static bool fnl_uses_ttf_substitute(void)
 {
-	return sys4_text_is_gbk || sys4_has_mai_word_table() || !config.fnl_path;
+	// Only bypass a usable .fnl bitmap library when a user-picked Gothic TTF
+	// actually loaded (get_font() routes .fnl face >= 256 to font_ttf[FONT_GOTHIC]).
+	return sys4_text_is_gbk || sys4_has_mai_word_table() || !config.fnl_path
+		|| user_font_loaded[FONT_GOTHIC];
 }
 
 static void set_fnl_substitute_scales(const float *scales, unsigned count)
@@ -372,12 +419,13 @@ out:
 
 void gfx_font_init(void)
 {
-	if (font_initialized)
+	if (__atomic_load_n(&font_initialized, __ATOMIC_ACQUIRE))
 		return;
+	__atomic_store_n(&user_font_failed, false, __ATOMIC_RELEASE);
 	ft_font_init();
-	init_fnl_substitute_scale();
 	font_ttf[FONT_GOTHIC] = load_font(FONT_GOTHIC);
 	font_ttf[FONT_MINCHO] = load_font(FONT_MINCHO);
+	init_fnl_substitute_scale();
 
 	if (config.fnl_path && !fnl_uses_ttf_substitute()) {
 		struct fnl *fnl = fnl_open(config.fnl_path);
@@ -394,7 +442,7 @@ void gfx_font_init(void)
 	}
 	if ((config.fnl_path || fnl_substitute_count || (ain && ain->version >= 12)) && !game_rance7_mg)
 		gfx_text_advance_edges = true;
-	font_initialized = true;
+	__atomic_store_n(&font_initialized, true, __ATOMIC_RELEASE);
 }
 
 static struct font *get_font(unsigned face)
@@ -430,11 +478,15 @@ static struct font_size *text_style_font_size(struct text_style *ts)
 	return ts->font_size = gfx_font_get_size(ts->face, ts->size);
 }
 
+#ifndef MAX_CACHED_GLYPHS_PER_SIZE
 #ifdef __SWITCH__
 #define MAX_CACHED_GLYPHS_PER_SIZE 1024
 #else
 #define MAX_CACHED_GLYPHS_PER_SIZE 4096
 #endif
+#endif
+
+static uint64_t glyph_lru_clock = 0;
 
 struct glyph_cache_tracker {
 	struct font_size *fs;
@@ -472,24 +524,95 @@ static void free_cached_glyph(void *val)
 	free(g);
 }
 
+struct glyph_evict_entry {
+	int key;
+	struct glyph *g;
+	uint64_t last_used;
+};
+
+struct glyph_evict_list {
+	struct glyph_evict_entry *items;
+	size_t count;
+	size_t cap;
+};
+
+static void collect_glyph_slot(struct ht_slot *slot, void *data)
+{
+	if (!slot || !slot->value)
+		return;
+	struct glyph_evict_list *list = data;
+	if (list->count == list->cap) {
+		size_t ncap = list->cap ? list->cap * 2 : 256;
+		list->items = xrealloc(list->items, ncap * sizeof(*list->items));
+		list->cap = ncap;
+	}
+	struct glyph *g = slot->value;
+	list->items[list->count++] = (struct glyph_evict_entry){
+		.key = slot->ikey,
+		.g = g,
+		.last_used = g->last_used,
+	};
+}
+
+static int compare_glyph_evict_entry(const void *a, const void *b)
+{
+	const struct glyph_evict_entry *ga = a;
+	const struct glyph_evict_entry *gb = b;
+	if (ga->last_used < gb->last_used)
+		return -1;
+	if (ga->last_used > gb->last_used)
+		return 1;
+	if (ga->key < gb->key)
+		return -1;
+	if (ga->key > gb->key)
+		return 1;
+	return 0;
+}
+
+static void evict_oldest_glyphs(struct font_size *size, unsigned *cached_count)
+{
+	struct glyph_evict_list list = {0};
+	ht_foreach(size->glyph_table, collect_glyph_slot, &list);
+	if (list.count == 0) {
+		*cached_count = 0;
+		free(list.items);
+		return;
+	}
+	qsort(list.items, list.count, sizeof(*list.items), compare_glyph_evict_entry);
+	size_t nr_evict = list.count / 4;
+	if (nr_evict == 0)
+		nr_evict = 1;
+	for (size_t i = 0; i < nr_evict; i++)
+		free_cached_glyph(list.items[i].g);
+
+	struct hash_table *new_table = ht_create(MAX_CACHED_GLYPHS_PER_SIZE);
+	for (size_t i = nr_evict; i < list.count; i++) {
+		struct ht_slot *s = ht_put_int(new_table, list.items[i].key, NULL);
+		s->value = list.items[i].g;
+	}
+	ht_free_int(size->glyph_table);
+	size->glyph_table = new_table;
+	*cached_count = (unsigned)(list.count - nr_evict);
+	free(list.items);
+}
+
 static struct glyph *font_get_glyph(struct font_size *size, uint32_t code, enum font_weight weight)
 {
 	if (!size)
 		return NULL;
 	if (!size->glyph_table)
-		size->glyph_table = ht_create(4096);
+		size->glyph_table = ht_create(MAX_CACHED_GLYPHS_PER_SIZE);
 	unsigned *cached_count = get_glyph_cache_count(size);
 	// return cached glyph if available
 	struct ht_slot *slot = ht_put_int(size->glyph_table, code, NULL);
 	if (slot->value)
 		gfx_remap_texture(&((struct glyph*)slot->value)->t[weight]);
-	if (slot->value && ((struct glyph*)slot->value)->t[weight].handle)
+	if (slot->value && ((struct glyph*)slot->value)->t[weight].handle) {
+		((struct glyph*)slot->value)->last_used = ++glyph_lru_clock;
 		return slot->value;
+	}
 	if (!slot->value && *cached_count >= MAX_CACHED_GLYPHS_PER_SIZE) {
-		ht_foreach_value(size->glyph_table, free_cached_glyph);
-		ht_free_int(size->glyph_table);
-		size->glyph_table = ht_create(4096);
-		*cached_count = 0;
+		evict_oldest_glyphs(size, cached_count);
 		slot = ht_put_int(size->glyph_table, code, NULL);
 	}
 	// alloc if necessary
@@ -500,6 +623,7 @@ static struct glyph *font_get_glyph(struct font_size *size, uint32_t code, enum 
 	// render glyph
 	if (!size->font->get_glyph(size, slot->value, code, weight))
 		return NULL;
+	((struct glyph*)slot->value)->last_used = ++glyph_lru_clock;
 	return slot->value;
 }
 
@@ -842,12 +966,16 @@ void gfx_font_fini(void)
 	free(glyph_cache_trackers);
 	glyph_cache_trackers = NULL;
 	nr_glyph_cache_trackers = cap_glyph_cache_trackers = 0;
+	glyph_lru_clock = 0;
 	memset(fnl_substitute_scales, 0, sizeof(fnl_substitute_scales));
 	fnl_substitute_count = 0;
 	gfx_text_advance_edges = false;
 	font_metrics = (struct font_metrics){ .size = 16, .face = FONT_GOTHIC, .weight = FW_BOLD,
 		.color = { 255, 255, 255, 255 } };
-	font_initialized = false;
+	user_font_loaded[FONT_GOTHIC] = false;
+	user_font_loaded[FONT_MINCHO] = false;
+	__atomic_store_n(&user_font_failed, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&font_initialized, false, __ATOMIC_RELEASE);
 }
 #endif
 
@@ -1000,3 +1128,28 @@ const char *gfx_get_font_name(void)
 		return sys4_text_is_gbk ? gbk_ms_mincho_name : mincho_name;
 	return sys4_text_is_gbk ? gbk_ms_gothic_name : gothic_name;
 }
+
+/*
+ * Status of the font picked in the Android font settings. The UI polls this after the
+ * game starts to tell the player whether their font is really in use.
+ * 0 = no custom font requested, 1 = loading, 2 = custom font loaded,
+ * 3 = custom font could not be loaded, built-in font is used instead.
+ */
+int gfx_user_font_status(void)
+{
+	if (!config.font_paths[FONT_GOTHIC] && !config.font_paths[FONT_MINCHO])
+		return 0;
+	if (!__atomic_load_n(&font_initialized, __ATOMIC_ACQUIRE))
+		return 1;
+	return __atomic_load_n(&user_font_failed, __ATOMIC_ACQUIRE) ? 3 : 2;
+}
+
+#ifdef __ANDROID__
+JNIEXPORT jint JNICALL
+Java_io_github_kichikuou_xsystem4_FontStatusBridge_nativeGetFontStatus(JNIEnv *env, jclass clazz)
+{
+	(void)env;
+	(void)clazz;
+	return (jint)gfx_user_font_status();
+}
+#endif

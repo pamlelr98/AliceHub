@@ -816,7 +816,7 @@ int main(void) {
 #include <string.h>
 typedef uint32_t Uint32;
 typedef int64_t int64_t;
-enum { SDL_PEEKEVENT = 1, SDL_APP_WILLENTERBACKGROUND = 0x103, SDL_APP_DIDENTERFOREGROUND = 0x106, VK_CONTROL = 17 };
+enum { SDL_PEEKEVENT = 1, SDL_GETEVENT = 2, SDL_APP_WILLENTERBACKGROUND = 0x103, SDL_APP_DIDENTERBACKGROUND = 0x104, SDL_APP_DIDENTERFOREGROUND = 0x106, VK_CONTROL = 17 };
 typedef struct { Uint32 type; } SDL_Event;
 static SDL_Event queue[32];
 static int queue_len = 0;
@@ -846,12 +846,22 @@ static void SDL_PumpEvents(void) {
     }
 }
 static int SDL_PeepEvents(SDL_Event *events, int numevents, int action, Uint32 minType, Uint32 maxType) {
-    assert(action == SDL_PEEKEVENT);
+    assert(action == SDL_PEEKEVENT || action == SDL_GETEVENT);
     int out = 0;
-    for (int i = 0; i < queue_len && out < numevents; i++) {
-        if (queue[i].type >= minType && queue[i].type <= maxType)
-            events[out++] = queue[i];
+    int kept = 0;
+    for (int i = 0; i < queue_len; i++) {
+        if (out < numevents && queue[i].type >= minType && queue[i].type <= maxType) {
+            if (events)
+                events[out] = queue[i];
+            out++;
+            if (action == SDL_GETEVENT)
+                continue;
+        }
+        if (action == SDL_GETEVENT)
+            queue[kept++] = queue[i];
     }
+    if (action == SDL_GETEVENT)
+        queue_len = kept;
     return out;
 }
 static void gfx_android_on_background(void) { s_android_in_background = true; bg_calls++; }
@@ -862,10 +872,13 @@ static void clear_active_touch_fingers(void) { cleared_touch_fingers++; }
 static void release_long_touch_ctrl(void) {}
 static void reset_gamepad_transient_state(void) {}
 static void reset_movie_hold_state(void) {}
+static void movie_on_background(bool v) { (void)v; }
 static void mixer_set_app_backgrounded(bool v) { (void)v; }
+static void mixer_retry_audio_device(void) {}
 static void savedata_flush_on_background(void) {}
 ''' + '\n'.join([
             function('src/video.c', 'bool gfx_android_consume_lifecycle_event'),
+            function('src/video.c', 'void gfx_android_pump_lifecycle'),
             function('src/video.c', 'void gfx_android_delay'),
             function('src/input.c', 'static void on_app_will_enter_background'),
             function('src/input.c', 'static void on_app_did_enter_foreground'),
@@ -936,6 +949,7 @@ enum {
     GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_WRAP_R,
     GL_LINEAR, GL_LINEAR_MIPMAP_LINEAR, GL_CLAMP_TO_EDGE,
     GL_RENDERBUFFER, GL_DEPTH_COMPONENT16,
+    COLOR_TEXTURE_UNIT = 0, LIGHT_TEXTURE_UNIT = 1,
     DTX_SKYBOX = 5, DTX_NR_CELL_TEXTURE_TYPES = 7, DRAW_FIELD = 3, DRAW_DUNGEON_14 = 2
 };
 typedef struct { uint8_t r, g, b, a; } SDL_Color;
@@ -1042,6 +1056,9 @@ struct dungeon_renderer {
 struct dungeon_context {
     int version; struct dungeon_map *map; struct dgn *dgn; struct dtx *dtx;
     struct dungeon_renderer *renderer; Texture texture; GLuint depth_buffer;
+    GLuint fbo, fbo_color_tex, fbo_depth_rb;
+    int fbo_w, fbo_h;
+    bool fbo_complete;
 };
 static void dungeon_map_init(struct dungeon_context *ctx) { map_init_calls++; ctx->map->textures[0].handle = ++next_id; }
 static void dungeon_map_reveal(struct dungeon_context *ctx, int x, int y, int z, bool redraw) { (void)ctx; (void)x; (void)y; (void)z; (void)redraw; map_reveal_calls++; }
@@ -1083,10 +1100,12 @@ int main(void) {
     struct dtx dtx = { .nr_columns = 1 };
     struct dungeon_context ctx = {
         .version = DRAW_DUNGEON_14, .map = &map, .dgn = &dgn, .dtx = &dtx,
-        .renderer = &r, .texture = { .handle = 61, .w = 640, .h = 480 }, .depth_buffer = 62
+        .renderer = &r, .texture = { .handle = 61, .w = 640, .h = 480 }, .depth_buffer = 62,
+        .fbo = 63, .fbo_color_tex = 61, .fbo_depth_rb = 62, .fbo_w = 640, .fbo_h = 480, .fbo_complete = true
     };
     dungeon_context_on_gl_reset(&ctx);
     assert(gl_delete_calls == 0);
+    assert(ctx.fbo == 0 && !ctx.fbo_complete && ctx.fbo_color_tex == 0 && ctx.fbo_depth_rb == 0);
     assert(ctx.texture.handle >= 1000 && ctx.depth_buffer >= 1000);
     assert(map_tex.handle >= 1000 && map_init_calls == 0);
     assert(r.shader.program >= 1000 && r.raster_shader.s.program >= 1000);
@@ -1486,8 +1505,7 @@ static void dungeon_renderer_set_sky_texture_set(struct dungeon_renderer *r, str
 
 struct string { int size; char *text; };
 static char *last_wav_path = NULL;
-static char *gamedir_path_icase(const char *p) { return strcmp(p, "hit.wav") == 0 ? strdup("/game/HIT.WAV") : NULL; }
-static char *gamedir_path(const char *p) { (void)p; return strdup("/game/fallback.wav"); }
+static char *gamedir_path(const char *p) { return strcmp(p, "hit.wav") == 0 ? strdup("/game/HIT.WAV") : strdup("/game/fallback.wav"); }
 static int wav_prepare_from_file(int ch, char *path) {
     (void)ch;
     free(last_wav_path);

@@ -21,13 +21,18 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.Charset
+import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 interface GameListObserver {
     fun onInstallProgress(path: String)
@@ -49,9 +54,19 @@ sealed class InstallState {
     data class Failed(val msgId: Int) : InstallState()
 }
 
-data class Item(val name: String, val path: File, val homedir: File, val savedir: File?, val icon: File?, val error: String?) {
+data class Item @JvmOverloads constructor(
+    val name: String,
+    val path: File,
+    val homedir: File,
+    val savedir: File?,
+    val icon: File?,
+    val error: String?,
+    val isLinked: Boolean = false
+) {
     @Volatile
     internal var cachedClassifiedId: String? = null
+    @Volatile
+    internal var cachedEngine: GameEngine? = null
     @Volatile
     internal var cachedHasMod: Boolean? = null
     @Volatile
@@ -74,12 +89,15 @@ data class Item(val name: String, val path: File, val homedir: File, val savedir
 
     internal fun invalidateMetadataCache() {
         cachedClassifiedId = null
+        cachedEngine = null
         cachedHasMod = null
         cachedModInfoResolved = false
         cachedModInfo = null
         cachedIconFingerprint = null
         cachedHasLocalCnMarkers = null
         cachedHasExplicitNonCnEdition = null
+        System4BootEntry.invalidateCache(path)
+        invalidateIconBitmapCache(icon)
     }
 
     companion object {
@@ -88,46 +106,81 @@ data class Item(val name: String, val path: File, val homedir: File, val savedir
                 (value.allocationByteCount / 1024).coerceAtLeast(1)
         }
 
-        fun fromDirectory(dir: File, homedir: File, context: Context): Item {
-            val isSys3x = GameCatalog.isSystem3xGameDir(dir)
-            val iniFile = resolveLaunchIniFile(dir)
-            if (!iniFile.exists() && !isSys3x) {
+        internal fun invalidateIconBitmapCache(iconFile: File?) {
+            val prefix = iconFile?.absolutePath ?: return
+            runCatching {
+                synchronized(iconBitmapCache) {
+                    val keys = iconBitmapCache.snapshot().keys.filter { it.startsWith("$prefix:") }
+                    for (k in keys) {
+                        iconBitmapCache.remove(k)
+                    }
+                }
+            }
+        }
+
+        @JvmOverloads
+        fun fromDirectory(dir: File, homedir: File, context: Context, isLinked: Boolean = false): Item =
+            fromDirectory(dir, homedir, context, isLinked = isLinked, prelistedChildren = null)
+
+        internal fun fromDirectory(
+            dir: File,
+            homedir: File,
+            context: Context,
+            isLinked: Boolean = false,
+            prelistedChildren: Array<out File>?
+        ): Item {
+            val children = prelistedChildren ?: dir.listFiles().orEmpty()
+            val files = children.filter { it.isFile }
+            val fileNames = files.map { it.name }
+            val isLegacySys3 = GameCatalog.isLegacySystem3GameFiles(fileNames)
+            val isSys3x = isLegacySys3 || GameCatalog.isSystem3xGameFiles(fileNames)
+            val resolvedEngine = when {
+                isLegacySys3 -> GameEngine.SYSTEM13
+                isSys3x -> GameEngine.SYSTEM35
+                else -> GameEngine.SYSTEM4
+            }
+            val iniFile = resolveLaunchIniFile(dir, files)
+            val iniExists = files.any { it.name == iniFile.name } ||
+                (prelistedChildren == null && files.isEmpty() && iniFile.exists())
+            if (!iniExists && !isSys3x) {
                 val err = context.getString(R.string.toast_no_ini, dir.path)
                 Log.w("GameList", err)
-                return Item(dir.name, dir, homedir, null, null, err).apply {
-                    GameCatalog.classifyItem(this)
+                return Item(dir.name, dir, homedir, null, null, err, isLinked = isLinked).apply {
+                    cachedEngine = resolvedEngine
+                    GameCatalog.classifyItem(this, children)
                     cachedHasMod = false
                     cachedModInfo = null
                     cachedModInfoResolved = true
                     cachedIconFingerprint = ""
-                    cachedHasLocalCnMarkers = GameCatalog.hasLocalChineseMarkers(dir)
-                    cachedHasExplicitNonCnEdition = GameCatalog.hasExplicitNonChineseEdition(dir)
+                    cachedHasLocalCnMarkers = GameCatalog.hasLocalChineseMarkers(dir, children)
+                    cachedHasExplicitNonCnEdition = GameCatalog.hasExplicitNonChineseEdition(dir, files)
                 }
             }
-            val icon = findIcon(dir)
-            val iconFp = icon?.takeIf { it.isFile }?.let { "${it.lastModified()}:${it.length()}" }.orEmpty()
-            val ini = if (iniFile.exists()) System40Ini.parse(iniFile) else System40Ini(null, null)
+            val rawIniBytes = if (iniExists) runCatching { iniFile.readBytes() }.getOrNull() else null
+            val ini = if (rawIniBytes != null) System40Ini.parse(rawIniBytes) else System40Ini(null, null)
+            val earlyClassifiedId = GameCatalog.classifyGameRootDir(dir, children)
+            val isBuiltInEarly = earlyClassifiedId != null && GameCatalog.isBuiltInGameId(earlyClassifiedId)
             val fallbackSys3Name = if (isSys3x) {
                 when {
-                    GameCatalog.isLegacySystem3GameDir(dir) -> GameCatalog.legacySystem3Title(dir) ?: dir.name
-                    GameCatalog.isRance04GameDir(dir) -> context.getString(R.string.game_rance04_title)
-                    GameCatalog.isRance41GameDir(dir) -> context.getString(R.string.game_rance41_title)
-                    GameCatalog.isRance42GameDir(dir) -> context.getString(R.string.game_rance42_title)
-                    GameCatalog.isRance5dGameDir(dir) -> context.getString(R.string.game_rance5d_title)
-                    GameCatalog.isEscalayerGameDir(dir) -> context.getString(R.string.game_escalayer_title)
-                    GameCatalog.isKichikuouGameDir(dir) -> context.getString(R.string.game_kichikuou_title)
-                    GameCatalog.isDaiakujiGameDir(dir) -> context.getString(R.string.game_daiakuji_title)
-                    GameCatalog.isTsumamiguiGameDir(dir) -> context.getString(R.string.game_tsumamigui_title)
-                    GameCatalog.isKaerunyoGameDir(dir) -> context.getString(R.string.game_kaerunyo_title)
-                    GameCatalog.isAtlachnachaGameDir(dir) -> context.getString(R.string.game_atlachnacha_title)
-                    GameCatalog.isReishikiGameDir(dir) -> context.getString(R.string.game_reishiki_title)
+                    isLegacySys3 -> GameCatalog.legacySystem3Title(dir, files) ?: dir.name
+                    earlyClassifiedId == GameCatalog.ID_RANCE04 -> context.getString(R.string.game_rance04_title)
+                    earlyClassifiedId == GameCatalog.ID_RANCE41 -> context.getString(R.string.game_rance41_title)
+                    earlyClassifiedId == GameCatalog.ID_RANCE42 -> context.getString(R.string.game_rance42_title)
+                    earlyClassifiedId == GameCatalog.ID_RANCE5D -> context.getString(R.string.game_rance5d_title)
+                    earlyClassifiedId == GameCatalog.ID_ESCALAYER -> context.getString(R.string.game_escalayer_title)
+                    earlyClassifiedId == GameCatalog.ID_KICHIKUOU -> context.getString(R.string.game_kichikuou_title)
+                    earlyClassifiedId == GameCatalog.ID_DAIAKUJI -> context.getString(R.string.game_daiakuji_title)
+                    earlyClassifiedId == GameCatalog.ID_TSUMAMIGUI -> context.getString(R.string.game_tsumamigui_title)
+                    earlyClassifiedId == GameCatalog.ID_KAERUNYO -> context.getString(R.string.game_kaerunyo_title)
+                    earlyClassifiedId == GameCatalog.ID_ATLACHNACHA -> context.getString(R.string.game_atlachnacha_title)
+                    earlyClassifiedId == GameCatalog.ID_REISHIKI -> context.getString(R.string.game_reishiki_title)
                     else -> dir.name
                 }
             } else {
                 null
             }
-            val fallbackSys4Name = if (!isSys3x && iniFile.exists()) {
-                resolveFallbackSystem4Name(dir, ini)
+            val fallbackSys4Name = if (!isSys3x && iniExists) {
+                resolveFallbackSystem4Name(dir, ini, fileNames)
             } else {
                 null
             }
@@ -135,25 +188,50 @@ data class Item(val name: String, val path: File, val homedir: File, val savedir
             if (effectiveGameName == null) {
                 val err = context.getString(R.string.toast_no_GameName, iniFile.path)
                 Log.w("GameList", err)
-                return Item(dir.name, dir, homedir, null, icon, err).apply {
-                    GameCatalog.classifyItem(this)
+                val icon = if (isBuiltInEarly) null else findIconFromFiles(dir, files, context, isLinked)
+                val iconFp = icon?.takeIf { it.isFile }?.let { "${it.lastModified()}:${it.length()}" }.orEmpty()
+                return Item(dir.name, dir, homedir, null, icon, err, isLinked = isLinked).apply {
+                    cachedEngine = resolvedEngine
+                    if (earlyClassifiedId != null) {
+                        cachedClassifiedId = earlyClassifiedId
+                    } else {
+                        GameCatalog.classifyItem(this, children)
+                    }
                     cachedHasMod = false
                     cachedModInfo = null
                     cachedModInfoResolved = true
                     cachedIconFingerprint = iconFp
-                    cachedHasLocalCnMarkers = GameCatalog.hasLocalChineseMarkers(dir)
-                    cachedHasExplicitNonCnEdition = GameCatalog.hasExplicitNonChineseEdition(dir)
+                    cachedHasLocalCnMarkers = GameCatalog.hasLocalChineseMarkers(dir, children)
+                    cachedHasExplicitNonCnEdition = GameCatalog.hasExplicitNonChineseEdition(dir, files, iniFile, ini)
                 }
             }
-            val launchTarget = System4BootEntry.resolveLaunchTarget(context, dir)
-            val savedir = resolveSaveDirForTarget(context, dir, launchTarget)
-            savedir.mkdirs()
-            val modMeta = InstalledModInfo.readOrInfer(dir)
-            val hasModMarker = modMeta != null || detectInstalledMod(dir, ini)
+            if (!isSys3x) {
+                System4BootEntry.listEntries(dir, children)
+            }
+            val launchTarget = System4BootEntry.resolveLaunchTarget(context, dir, files)
+            val savedir = resolveSaveDirForTarget(context, dir, launchTarget, files, iniFile, rawIniBytes)
+            if (!savedir.isDirectory) {
+                savedir.mkdirs()
+            }
+            val detectedMod = detectInstalledMod(dir, ini, files)
+            val modDetectorPrimaryIni = files.firstOrNull { it.name == "System40.ini" }
+                ?: files.firstOrNull { it.name == "AliceStart.ini" }
+                ?: files.firstOrNull {
+                    it.name.equals("System40.ini", ignoreCase = true) ||
+                        it.name.equals("AliceStart.ini", ignoreCase = true)
+                }
+            val launchMatchesModDetectorIni = iniExists &&
+                (modDetectorPrimaryIni == null || iniFile.name == modDetectorPrimaryIni.name)
+            val modMeta = if (launchMatchesModDetectorIni) {
+                InstalledModInfo.readOrInfer(dir, ini, files, knownHasMod = detectedMod)
+            } else {
+                InstalledModInfo.readOrInfer(dir, parsedIni = null, prelistedFiles = files, knownHasMod = null)
+            }
+            val hasModMarker = modMeta != null || detectedMod
             val rawName = effectiveGameName.replace("兰斯１０", "兰斯10")
             val displayName = if (hasModMarker) {
-                val bakIni = File(dir, "AliceStart.ini.vanilla.bak").takeIf { it.exists() }
-                    ?: File(dir, "System40.ini.vanilla.bak").takeIf { it.exists() }
+                val bakIni = files.firstOrNull { it.name == "AliceStart.ini.vanilla.bak" }
+                    ?: files.firstOrNull { it.name == "System40.ini.vanilla.bak" }
                 val baseName = (bakIni?.let { System40Ini.parse(it).gameName }
                     ?: when {
                         rawName.contains("收费必是倒卖") || rawName.contains("日不落") ||
@@ -184,19 +262,37 @@ data class Item(val name: String, val path: File, val homedir: File, val savedir
             } else {
                 rawName
             }
-            return Item(displayName, dir, homedir, savedir, icon, null).apply {
-                GameCatalog.classifyItem(this)
+            val probeItem = Item(displayName, dir, homedir, savedir, null, null, isLinked = isLinked).apply {
+                cachedEngine = resolvedEngine
+                if (earlyClassifiedId != null) {
+                    cachedClassifiedId = earlyClassifiedId
+                }
+            }
+            val finalClassifiedId = earlyClassifiedId ?: GameCatalog.classifyItem(probeItem, children)
+            val icon = if (GameCatalog.isBuiltInGameId(finalClassifiedId)) {
+                null
+            } else {
+                findIconFromFiles(dir, files, context, isLinked)
+            }
+            val iconFp = icon?.takeIf { it.isFile }?.let { "${it.lastModified()}:${it.length()}" }.orEmpty()
+            val finalItem = if (icon == null) probeItem else probeItem.copy(icon = icon)
+            return finalItem.apply {
+                cachedEngine = resolvedEngine
+                if (probeItem.cachedClassifiedId != null) {
+                    cachedClassifiedId = probeItem.cachedClassifiedId
+                }
                 cachedHasMod = hasModMarker
                 cachedModInfo = modMeta
                 cachedModInfoResolved = true
                 cachedIconFingerprint = iconFp
-                cachedHasLocalCnMarkers = GameCatalog.hasLocalChineseMarkers(dir)
-                cachedHasExplicitNonCnEdition = GameCatalog.hasExplicitNonChineseEdition(dir)
+                cachedHasLocalCnMarkers = GameCatalog.hasLocalChineseMarkers(dir, children)
+                cachedHasExplicitNonCnEdition = GameCatalog.hasExplicitNonChineseEdition(dir, files, iniFile, ini)
             }
         }
 
-        fun resolveFallbackSystem4Name(dir: File, ini: System40Ini): String? {
-            val fileNames = dir.listFiles()?.filter { it.isFile }?.map { it.name }.orEmpty()
+        @JvmOverloads
+        fun resolveFallbackSystem4Name(dir: File, ini: System40Ini, prelistedFileNames: List<String>? = null): String? {
+            val fileNames = prelistedFileNames ?: dir.listFiles()?.filter { it.isFile }?.map { it.name }.orEmpty()
             val matchedCodeFile = GameCatalog.matchConfiguredSystem4CodeFileName(ini.codeName, fileNames)
                 ?: ini.codeName?.let { System4BootEntry.resolveConfiguredScript(it, dir)?.name }
                 ?: return null
@@ -223,33 +319,66 @@ data class Item(val name: String, val path: File, val homedir: File, val savedir
             return File(filesDir, "saves/${gameDir.name}$suffix")
         }
 
-        private fun saveDirName(gameDir: File, target: File): String {
-            val suffix = if (System4BootEntry.usesDaiSengokuSaveFolder(gameDir, target)) {
+        private fun saveDirName(
+            context: Context,
+            gameDir: File,
+            target: File,
+            prelistedFiles: List<File>? = null,
+            preReadIniFile: File? = null,
+            preReadIniBytes: ByteArray? = null
+        ): String {
+            val base = LinkedGameStorage.resolveSaveDirBaseName(context, gameDir)
+            val suffix = if (System4BootEntry.usesDaiSengokuSaveFolder(
+                    gameDir,
+                    target,
+                    prelistedFiles,
+                    preReadIniFile,
+                    preReadIniBytes
+                )
+            ) {
                 DAISENGOKU_SAVE_DIR_SUFFIX
             } else {
                 ""
             }
-            return "${gameDir.name}$suffix"
+            return "$base$suffix"
         }
 
         fun resolveSaveDirForTarget(context: Context, gameDir: File, target: File): File =
-            AppStorage.saveDir(context, saveDirName(gameDir, target))
+            AppStorage.saveDir(context, saveDirName(context, gameDir, target))
+
+        internal fun resolveSaveDirForTarget(
+            context: Context,
+            gameDir: File,
+            target: File,
+            prelistedFiles: List<File>?,
+            preReadIniFile: File?,
+            preReadIniBytes: ByteArray?
+        ): File = AppStorage.saveDir(
+            context,
+            saveDirName(context, gameDir, target, prelistedFiles, preReadIniFile, preReadIniBytes)
+        )
 
         fun resolveSaveDir(context: Context, gameDir: File): File =
             resolveSaveDirForTarget(context, gameDir, System4BootEntry.resolveLaunchTarget(context, gameDir))
 
-        fun detectInstalledMod(dir: File, parsedIni: System40Ini? = null): Boolean {
-            if (File(dir, InstalledModInfo.META_FILE_NAME).isFile ||
-                File(dir, ".mod_installed_files.txt").isFile ||
-                File(dir, NON_VANILLA_BASELINE_MARKER).isFile
-            ) {
-                return true
-            }
-            val children = dir.listFiles()
+        @JvmOverloads
+        fun detectInstalledMod(
+            dir: File,
+            parsedIni: System40Ini? = null,
+            prelistedFiles: List<File>? = null
+        ): Boolean {
+            val children = prelistedFiles ?: dir.listFiles()?.filter { it.isFile }
             if (children != null) {
                 for (f in children) {
                     if (!f.isFile) continue
-                    val lower = f.name.lowercase()
+                    val name = f.name
+                    if (name == InstalledModInfo.META_FILE_NAME ||
+                        name == ".mod_installed_files.txt" ||
+                        name == NON_VANILLA_BASELINE_MARKER
+                    ) {
+                        return true
+                    }
+                    val lower = name.lowercase()
                     if (lower.endsWith(".vanilla.bak") ||
                         (lower.startsWith("rance10modcg") && lower.endsWith(".afa")) ||
                         (lower.startsWith("rance10modflat") && lower.endsWith(".afa")) ||
@@ -269,14 +398,21 @@ data class Item(val name: String, val path: File, val homedir: File, val savedir
                         return true
                     }
                 }
+            } else if (File(dir, InstalledModInfo.META_FILE_NAME).isFile ||
+                File(dir, ".mod_installed_files.txt").isFile ||
+                File(dir, NON_VANILLA_BASELINE_MARKER).isFile
+            ) {
+                return true
             }
             val ini = parsedIni ?: run {
-                val iniFile = File(dir, "System40.ini").takeIf { it.isFile }
-                    ?: File(dir, "AliceStart.ini").takeIf { it.isFile }
+                val iniFile = children?.firstOrNull { it.name == "System40.ini" }
+                    ?: children?.firstOrNull { it.name == "AliceStart.ini" }
                     ?: children?.firstOrNull {
-                        it.isFile && (it.name.equals("System40.ini", ignoreCase = true) ||
-                            it.name.equals("AliceStart.ini", ignoreCase = true))
+                        it.name.equals("System40.ini", ignoreCase = true) ||
+                            it.name.equals("AliceStart.ini", ignoreCase = true)
                     }
+                    ?: File(dir, "System40.ini").takeIf { it.isFile }
+                    ?: File(dir, "AliceStart.ini").takeIf { it.isFile }
                 iniFile?.let { System40Ini.parse(it) }
             }
             if (ini != null) {
@@ -307,29 +443,47 @@ data class Item(val name: String, val path: File, val homedir: File, val savedir
                 (dir.listFiles()?.any { it.name.endsWith(".vanilla.bak") } == true)
         }
 
-        private fun findIcon(dir: File): File? {
-            dir.listFiles()?.forEach {
-                if (it.isFile && it.extension.equals("ico", ignoreCase = true)) {
-                    return it
-                }
+        private fun findIconFromFiles(dir: File, files: List<File>, context: Context, isLinked: Boolean): File? {
+            files.firstOrNull { it.isFile && it.extension.equals("ico", ignoreCase = true) }?.let { return it }
+            if (isLinked || !dir.canWrite()) {
+                return LinkedGameStorage.findOrExtractIconReadOnly(context, dir, files)
+            }
+            val exeFiles = files.filter { file ->
+                file.isFile && file.extension.equals("exe", ignoreCase = true) &&
+                    !file.name.equals("OpenSaveFolder.exe", ignoreCase = true) &&
+                    !file.name.equals("ResetConfig.exe", ignoreCase = true) &&
+                    !file.name.equals("Uninstaller.exe", ignoreCase = true)
+            }
+            if (exeFiles.isEmpty()) return null
+            val cacheDir = File(context.applicationContext.cacheDir, "linked_icons")
+            val noIconMarker = File(cacheDir, "${LinkedGameStorage.shortPathHash(LinkedGameStorage.normalizePath(dir))}.noicon")
+            val newestExeMtime = exeFiles.maxOf { it.lastModified() }
+            if (noIconMarker.isFile && noIconMarker.lastModified() >= newestExeMtime) {
+                return null
             }
             try {
-                dir.listFiles { file ->
-                    file.isFile && file.extension.equals("exe", ignoreCase = true) &&
-                        !file.name.equals("OpenSaveFolder.exe", ignoreCase = true) &&
-                        !file.name.equals("ResetConfig.exe", ignoreCase = true) &&
-                        !file.name.equals("Uninstaller.exe", ignoreCase = true)
-                }?.forEach { exeFile ->
+                exeFiles.forEach { exeFile ->
                     PEResourceExtractor.create(exeFile)?.extractIcon()?.let { bytes ->
-                        val f = File(dir, ".xsystem4.ico")
-                        val tmp = File(dir, ".xsystem4.ico.tmp")
-                        tmp.writeBytes(bytes)
-                        if (!tmp.renameTo(f)) {
-                            f.writeBytes(bytes)
-                            tmp.delete()
+                        return try {
+                            val f = File(dir, ".xsystem4.ico")
+                            val tmp = File(dir, ".xsystem4.ico.tmp")
+                            tmp.writeBytes(bytes)
+                            if (!tmp.renameTo(f)) {
+                                f.writeBytes(bytes)
+                                tmp.delete()
+                            }
+                            if (noIconMarker.exists()) {
+                                noIconMarker.delete()
+                            }
+                            f
+                        } catch (_: Throwable) {
+                            LinkedGameStorage.findOrExtractIconReadOnly(context, dir, files)
                         }
-                        return f
                     }
+                }
+                if (cacheDir.isDirectory || cacheDir.mkdirs()) {
+                    noIconMarker.writeBytes(ByteArray(0))
+                    noIconMarker.setLastModified(maxOf(System.currentTimeMillis(), newestExeMtime))
                 }
             } catch (e: Throwable) {
                 Log.e("GameList", "Failed to extract or write icon", e)
@@ -338,11 +492,25 @@ data class Item(val name: String, val path: File, val homedir: File, val savedir
         }
     }
 
+    internal fun getCachedIconBitmap(reqSize: Int): Bitmap? {
+        val iconFile = icon ?: return null
+        val fp = cachedIconFingerprint?.takeIf { it.isNotEmpty() } ?: return null
+        val cacheKey = "${iconFile.absolutePath}:$fp:$reqSize"
+        return runCatching {
+            synchronized(iconBitmapCache) {
+                iconBitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }
+            }
+        }.getOrNull()
+    }
+
     fun getIconBitmap(reqSize: Int): Bitmap? {
         return try {
             val iconFile = icon ?: return null
+            getCachedIconBitmap(reqSize)?.let { return it }
             if (!iconFile.isFile) return null
-            val cacheKey = "${iconFile.absolutePath}:${iconFile.lastModified()}:${iconFile.length()}:$reqSize"
+            val fp = "${iconFile.lastModified()}:${iconFile.length()}"
+            cachedIconFingerprint = fp
+            val cacheKey = "${iconFile.absolutePath}:$fp:$reqSize"
             synchronized(iconBitmapCache) {
                 iconBitmapCache.get(cacheKey)?.takeIf { !it.isRecycled }
             }?.let { return it }
@@ -488,23 +656,39 @@ data class System40Ini(val gameName: String?, val SaveFolder: String?, val codeN
             return twoByteCount >= 2 && asciiLetterCount >= 4
         }
 
+        private val SJIS_CHARSET: Charset = Charset.forName("Shift_JIS")
+        private val GBK_CHARSET: Charset = Charset.forName("GBK")
+        private val CP1252_CHARSET: Charset? = runCatching { Charset.forName("windows-1252") }.getOrNull()
+        private val parseCacheLocal = ThreadLocal<IdentityHashMap<ByteArray, System40Ini>?>()
+
+        internal inline fun <T> withParseCache(block: () -> T): T {
+            val prev = parseCacheLocal.get()
+            if (prev != null) return block()
+            parseCacheLocal.set(IdentityHashMap())
+            return try {
+                block()
+            } finally {
+                parseCacheLocal.remove()
+            }
+        }
+
         private fun detectLegacyCharset(sampleRaw: ByteArray): Charset {
             if (ArchiveExtractor.looksLikeCp1252(sampleRaw)) {
-                return runCatching { Charset.forName("windows-1252") }.getOrElse { Charsets.ISO_8859_1 }
+                return CP1252_CHARSET ?: Charsets.ISO_8859_1
             }
             val decoded = ArchiveExtractor.decodeBestCjkText(sampleRaw, preferGbkOnTie = true)
-            val sjis = Charset.forName("Shift_JIS")
-            val gbk = Charset.forName("GBK")
-            return if (decoded == String(sampleRaw, sjis) && decoded != String(sampleRaw, gbk)) {
-                sjis
+            return if (decoded == String(sampleRaw, SJIS_CHARSET) && decoded != String(sampleRaw, GBK_CHARSET)) {
+                SJIS_CHARSET
             } else {
-                gbk
+                GBK_CHARSET
             }
         }
 
         fun parse(file: File): System40Ini = parse(file.readBytes())
 
         fun parse(raw: ByteArray): System40Ini {
+            val cache = parseCacheLocal.get()
+            cache?.get(raw)?.let { return it }
             val body = if (hasUtf8Bom(raw)) raw.copyOfRange(3, raw.size) else raw
             val chosenCharset = if (bytesLookUtf8(raw)) {
                 Charsets.UTF_8
@@ -523,9 +707,9 @@ data class System40Ini(val gameName: String?, val SaveFolder: String?, val codeN
                     }
                 }
                 val sample = titleSample ?: otherSample
-                if (sample != null) detectLegacyCharset(sample) else Charset.forName("GBK")
+                if (sample != null) detectLegacyCharset(sample) else GBK_CHARSET
             }
-            val cp1252 = runCatching { Charset.forName("windows-1252") }.getOrNull()
+            val cp1252 = CP1252_CHARSET
             var gameName: String? = null
             var registName: String? = null
             var SaveFolder: String? = null
@@ -546,7 +730,9 @@ data class System40Ini(val gameName: String?, val SaveFolder: String?, val codeN
                     }
                 }
             }
-            return System40Ini(gameName ?: registName, SaveFolder, codeName)
+            return System40Ini(gameName ?: registName, SaveFolder, codeName).also {
+                cache?.put(raw, it)
+            }
         }
     }
 }
@@ -556,22 +742,41 @@ data class System40Ini(val gameName: String?, val SaveFolder: String?, val codeN
 private val uninstallingPaths: MutableSet<String> = ConcurrentHashMap.newKeySet()
 private val backgroundCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-class GameList(activity: Activity) {
+class GameList internal constructor(activity: Activity, initialScanAsync: Boolean) {
+    constructor(activity: Activity) : this(activity, initialScanAsync = false)
+
     private val appContext: Context = activity.applicationContext
+    internal val appFilesDir: File = appContext.filesDir
     internal val publicStorageRoot = AppStorage.publicRoot(appContext)
+    @Volatile
+    internal var isClosed: Boolean = false
+        private set
+    @Volatile
+    internal var scannedLinkedStateGen: Long = LinkedGameStorage.stateGeneration()
+        private set
     private val context: Context
         get() = AppSettings.wrapThemeContext(appContext)
     private val items: ArrayList<Item> = arrayListOf()
+    @Volatile
+    private var itemsSnapshot: List<Item> = emptyList()
+
+    internal fun snapshotItems(): List<Item> = itemsSnapshot
     private val storageDirs: ArrayList<File> = arrayListOf()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var installJob: Job? = null
     private var syncJob: Job? = null
+    private val syncChangeCallbacks = ArrayList<() -> Unit>()
     private var retiringBarrierJob: Job? = null
     private var activeSessionGen: Long = 0L
     @Volatile
     private var activeAbortHandle: InstallAbortHandle? = null
     private var activeEvictPartial: (() -> List<File>)? = null
     private var diskSnapshot: Map<String, DirSignature> = emptyMap()
+    @Volatile
+    internal var hasCompletedInitialDiskScan: Boolean = !initialScanAsync
+        private set
+    private var needsInitialMaintenance: Boolean = initialScanAsync
+    private var cachePersistedForCurrentVersion: Boolean = false
     @Volatile
     var dataVersion: Long = 1L
         private set
@@ -598,14 +803,46 @@ class GameList(activity: Activity) {
         val journalModified: Long,
         val journalLength: Long,
         val saveDirModified: Long,
-        val saveDirEntries: List<String>
+        val saveDirEntries: List<String>,
+        val selectedBootEntry: String = ""
     )
 
     companion object {
-        internal fun computeDirSignature(dir: File, saveDir: File? = null): DirSignature {
-            val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
-            val launchIni = resolveLaunchIniFile(dir).takeIf { it.isFile }
-            val modVersionIni = OnlineInstaller.resolveModVersionIniFile(dir)
+        private const val STARTUP_CACHE_FILE = ".gamelist_cache_v1.json"
+        private const val STARTUP_CACHE_SCHEMA_VERSION = 1
+        private val cacheFileLock = Any()
+        private val cacheGeneration = AtomicLong(0L)
+        private val cacheWriteExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "AliceHub gamelist cache").apply { isDaemon = true }
+        }
+
+        private fun currentCacheAppVersion(): String =
+            "${BuildConfig.VERSION_CODE}:${BuildConfig.GIT_COMMIT}"
+
+        internal fun clearStartupCache(context: Context) {
+            cacheGeneration.incrementAndGet()
+            val appCtx = context.applicationContext ?: context
+            synchronized(cacheFileLock) {
+                runCatching { File(appCtx.filesDir, STARTUP_CACHE_FILE).delete() }
+                runCatching { File(appCtx.filesDir, "$STARTUP_CACHE_FILE.tmp").delete() }
+            }
+        }
+
+        internal fun computeDirSignature(dir: File, saveDir: File? = null): DirSignature =
+            computeDirSignature(dir, saveDir, selectedBootEntry = "", prelistedChildren = null)
+
+        internal fun computeDirSignature(
+            dir: File,
+            saveDir: File?,
+            selectedBootEntry: String,
+            prelistedChildren: Array<out File>?
+        ): DirSignature {
+            val children = prelistedChildren ?: dir.listFiles().orEmpty()
+            val files = children.filter { it.isFile }
+            val launchIni = resolveLaunchIniFile(dir, files).takeIf { f ->
+                files.any { it.name == f.name } || f.isFile
+            }
+            val modVersionIni = OnlineInstaller.resolveModVersionIniFile(dir, files)
             val sys3Ini = files.firstOrNull { it.name == "System3.ini" }
                 ?: files.firstOrNull { it.name.equals("system3.ini", ignoreCase = true) }
             val extraMeta = files.mapNotNull { f ->
@@ -621,8 +858,8 @@ class GameList(activity: Activity) {
                 }
             }.sorted()
             val iconFile = files.firstOrNull { it.extension.equals("ico", ignoreCase = true) }
-            val modMeta = File(dir, InstalledModInfo.META_FILE_NAME).takeIf { it.isFile }
-            val journal = File(dir, ".mod_installed_files.txt").takeIf { it.isFile }
+            val modMeta = files.firstOrNull { it.name == InstalledModInfo.META_FILE_NAME }
+            val journal = files.firstOrNull { it.name == ".mod_installed_files.txt" }
             val saveDirExists = saveDir != null && saveDir.isDirectory
             val saveEntries = if (saveDirExists) {
                 saveDir!!.listFiles()?.map { entry ->
@@ -651,7 +888,8 @@ class GameList(activity: Activity) {
                 journalModified = journal?.lastModified() ?: 0L,
                 journalLength = journal?.length() ?: 0L,
                 saveDirModified = if (saveDirExists) saveDir!!.lastModified() else 0L,
-                saveDirEntries = saveEntries
+                saveDirEntries = saveEntries,
+                selectedBootEntry = selectedBootEntry
             )
         }
     }
@@ -661,6 +899,10 @@ class GameList(activity: Activity) {
         createDummyIfEmpty: Boolean = false
     ): List<Pair<File, Boolean>> {
         val result = ArrayList<Pair<File, Boolean>>()
+        val publicRoot = AppStorage.publicRoot(appContext)
+        if (publicRoot != null && Environment.getExternalStorageState(publicRoot) != Environment.MEDIA_MOUNTED_READ_ONLY) {
+            AppStorage.ensureNoMediaForPublicStorage(appContext)
+        }
         for (storagePath in AppStorage.gameRoots(appContext)) {
             val state = Environment.getExternalStorageState(storagePath)
             val writable = state != Environment.MEDIA_MOUNTED_READ_ONLY
@@ -668,7 +910,7 @@ class GameList(activity: Activity) {
             if (writable && storagePath.absolutePath !in knownRoots) {
                 OnlineInstaller.recoverInterruptedReinstalls(storagePath)
             }
-            if (createDummyIfEmpty && writable && storagePath.parentFile != AppStorage.publicRoot(appContext) &&
+            if (createDummyIfEmpty && writable && storagePath.parentFile != publicRoot &&
                 storagePath.parentFile != appContext.filesDir
             ) {
                 val files = storagePath.listFiles()
@@ -688,31 +930,334 @@ class GameList(activity: Activity) {
     }
 
     private fun bumpDataVersion() {
+        itemsSnapshot = items.toList()
         dataVersion++
+        scheduleStartupCachePersist()
     }
 
-    private fun scanInstalledDirectories(roots: List<File>): List<Pair<File, File>> {
+    private fun ensureStorageDirs(): List<File> {
+        if (storageDirs.isEmpty()) {
+            storageDirs.addAll(AppStorage.gameRoots(appContext))
+        }
+        return storageDirs
+    }
+
+    private fun primaryStorageDir(): File = ensureStorageDirs()[0]
+
+    private fun isDetectedGameDirectoryFromChildren(dir: File, children: Array<out File>): Boolean {
+        val files = children.filter { it.isFile }
+        val fileNames = files.map { it.name }
+        if (GameCatalog.isSystem3xGameFiles(fileNames)) return true
+        val ini = resolveLaunchIniFile(dir, files)
+        return files.any { it.name == ini.name } || ini.exists()
+    }
+
+    private fun loadStartupCache() {
+        val cacheFile = File(appContext.filesDir, STARTUP_CACHE_FILE)
+        val raw = synchronized(cacheFileLock) {
+            if (!cacheFile.isFile) return
+            runCatching { cacheFile.readText(Charsets.UTF_8) }.getOrNull()
+        } ?: return
+        try {
+            val root = JSONObject(raw)
+            if (root.optInt("schemaVersion", -1) != STARTUP_CACHE_SCHEMA_VERSION) return
+            val expectedPublicRoot = publicStorageRoot?.absolutePath.orEmpty()
+            if (root.optString("publicRoot", "") != expectedPublicRoot) return
+            val expectedLocale = AppSettings.resolveLocale(appContext).toLanguageTag()
+            if (root.optString("localeTag", "") != expectedLocale) return
+
+            val cachedRootsArr = root.optJSONArray("storageDirs")
+            val restoredRoots = ArrayList<File>()
+            if (cachedRootsArr != null) {
+                for (i in 0 until cachedRootsArr.length()) {
+                    val p = cachedRootsArr.optString(i, "")
+                    if (p.isNotEmpty()) restoredRoots.add(File(p))
+                }
+            }
+
+            val itemsArr = root.optJSONArray("items") ?: JSONArray()
+            val restoredItems = ArrayList<Item>(itemsArr.length())
+            for (i in 0 until itemsArr.length()) {
+                val obj = itemsArr.optJSONObject(i) ?: continue
+                val pathStr = obj.optString("path", "")
+                val homeStr = obj.optString("homedir", "")
+                if (pathStr.isEmpty() || homeStr.isEmpty()) continue
+                if (pathStr in uninstallingPaths) continue
+                val savedirStr = obj.optString("savedir", "").takeIf { it.isNotEmpty() }
+                val iconStr = obj.optString("icon", "").takeIf { it.isNotEmpty() }
+                val errorStr = if (obj.has("error") && !obj.isNull("error")) obj.optString("error") else null
+                val item = Item(
+                    name = obj.optString("name", File(pathStr).name),
+                    path = File(pathStr),
+                    homedir = File(homeStr),
+                    savedir = savedirStr?.let { File(it) },
+                    icon = iconStr?.let { File(it) },
+                    error = errorStr,
+                    isLinked = obj.optBoolean("isLinked", false)
+                )
+                if (obj.has("cachedClassifiedId") && !obj.isNull("cachedClassifiedId")) {
+                    item.cachedClassifiedId = obj.optString("cachedClassifiedId").takeIf { it.isNotEmpty() }
+                }
+                if (obj.has("cachedEngine") && !obj.isNull("cachedEngine")) {
+                    item.cachedEngine = runCatching { GameEngine.valueOf(obj.optString("cachedEngine")) }.getOrNull()
+                }
+                if (obj.has("cachedHasMod") && !obj.isNull("cachedHasMod")) {
+                    item.cachedHasMod = obj.optBoolean("cachedHasMod")
+                }
+                item.cachedModInfoResolved = obj.optBoolean("cachedModInfoResolved", false)
+                val modObj = obj.optJSONObject("cachedModInfo")
+                if (modObj != null) {
+                    item.cachedModInfo = InstalledModInfo(
+                        version = modObj.optString("version", ""),
+                        baseVersion = if (modObj.has("baseVersion") && !modObj.isNull("baseVersion")) {
+                            modObj.optString("baseVersion")
+                        } else {
+                            null
+                        },
+                        fileId = modObj.optInt("fileId", -1),
+                        baseFileId = modObj.optInt("baseFileId", -1),
+                        fileName = modObj.optString("fileName", ""),
+                        uploadedAt = modObj.optString("uploadedAt", ""),
+                        source = modObj.optString("source", "online"),
+                        installedAtMs = modObj.optLong("installedAtMs", 0L),
+                        kind = modObj.optString("kind", InstalledModInfo.KIND_MOD),
+                        group = modObj.optString("group", "")
+                    )
+                }
+                if (obj.has("cachedIconFingerprint") && !obj.isNull("cachedIconFingerprint")) {
+                    item.cachedIconFingerprint = obj.optString("cachedIconFingerprint")
+                }
+                if (obj.has("cachedHasLocalCnMarkers") && !obj.isNull("cachedHasLocalCnMarkers")) {
+                    item.cachedHasLocalCnMarkers = obj.optBoolean("cachedHasLocalCnMarkers")
+                }
+                if (obj.has("cachedHasExplicitNonCnEdition") && !obj.isNull("cachedHasExplicitNonCnEdition")) {
+                    item.cachedHasExplicitNonCnEdition = obj.optBoolean("cachedHasExplicitNonCnEdition")
+                }
+                restoredItems.add(item)
+            }
+
+            val sameAppVersion = root.optString("appVersion", "") == currentCacheAppVersion()
+            val restoredSnap = HashMap<String, DirSignature>()
+            if (sameAppVersion) {
+                val snapObj = root.optJSONObject("diskSnapshot")
+                if (snapObj != null) {
+                    val keys = snapObj.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        val s = snapObj.optJSONObject(key) ?: continue
+                        val extraArr = s.optJSONArray("extraMetadataFingerprints")
+                        val extraList = ArrayList<String>(extraArr?.length() ?: 0)
+                        if (extraArr != null) {
+                            for (j in 0 until extraArr.length()) {
+                                extraList.add(extraArr.optString(j, ""))
+                            }
+                        }
+                        val saveArr = s.optJSONArray("saveDirEntries")
+                        val saveList = ArrayList<String>(saveArr?.length() ?: 0)
+                        if (saveArr != null) {
+                            for (j in 0 until saveArr.length()) {
+                                saveList.add(saveArr.optString(j, ""))
+                            }
+                        }
+                        restoredSnap[key] = DirSignature(
+                            dirModified = s.optLong("dirModified", 0L),
+                            launchIniName = s.optString("launchIniName", ""),
+                            launchIniModified = s.optLong("launchIniModified", 0L),
+                            launchIniLength = s.optLong("launchIniLength", 0L),
+                            modVersionIniName = s.optString("modVersionIniName", ""),
+                            modVersionIniModified = s.optLong("modVersionIniModified", 0L),
+                            modVersionIniLength = s.optLong("modVersionIniLength", 0L),
+                            system3IniName = s.optString("system3IniName", ""),
+                            system3IniModified = s.optLong("system3IniModified", 0L),
+                            system3IniLength = s.optLong("system3IniLength", 0L),
+                            extraMetadataFingerprints = extraList,
+                            iconName = s.optString("iconName", ""),
+                            iconModified = s.optLong("iconModified", 0L),
+                            iconLength = s.optLong("iconLength", 0L),
+                            modMetaModified = s.optLong("modMetaModified", 0L),
+                            modMetaLength = s.optLong("modMetaLength", 0L),
+                            journalModified = s.optLong("journalModified", 0L),
+                            journalLength = s.optLong("journalLength", 0L),
+                            saveDirModified = s.optLong("saveDirModified", 0L),
+                            saveDirEntries = saveList,
+                            selectedBootEntry = s.optString("selectedBootEntry", "")
+                        )
+                    }
+                }
+            }
+
+            storageDirs.clear()
+            storageDirs.addAll(restoredRoots)
+            items.clear()
+            items.addAll(restoredItems)
+            itemsSnapshot = items.toList()
+            diskSnapshot = restoredSnap
+            cachePersistedForCurrentVersion = sameAppVersion
+        } catch (t: Throwable) {
+            Log.w("GameList", "Failed to load startup cache, falling back to full scan", t)
+        }
+    }
+
+    private fun scheduleStartupCachePersist() {
+        val gen = cacheGeneration.get()
+        val publicRootStr = publicStorageRoot?.absolutePath.orEmpty()
+        val localeTag = AppSettings.resolveLocale(appContext).toLanguageTag()
+        val appVersionStr = currentCacheAppVersion()
+        val rootsCopy = storageDirs.map { it.absolutePath }
+        val itemsCopy = items.toList()
+        val snapCopy = HashMap(diskSnapshot)
+        val cacheFile = File(appContext.filesDir, STARTUP_CACHE_FILE)
+        val tmpFile = File(appContext.filesDir, "$STARTUP_CACHE_FILE.tmp")
+        cachePersistedForCurrentVersion = true
+        cacheWriteExecutor.execute {
+            if (cacheGeneration.get() != gen) return@execute
+            try {
+                val root = JSONObject()
+                    .put("schemaVersion", STARTUP_CACHE_SCHEMA_VERSION)
+                    .put("appVersion", appVersionStr)
+                    .put("publicRoot", publicRootStr)
+                    .put("localeTag", localeTag)
+                val rootsArr = JSONArray()
+                for (r in rootsCopy) rootsArr.put(r)
+                root.put("storageDirs", rootsArr)
+
+                val itemsArr = JSONArray()
+                for (item in itemsCopy) {
+                    val obj = JSONObject()
+                        .put("name", item.name)
+                        .put("path", item.path.absolutePath)
+                        .put("homedir", item.homedir.absolutePath)
+                        .put("savedir", item.savedir?.absolutePath.orEmpty())
+                        .put("icon", item.icon?.absolutePath.orEmpty())
+                        .put("isLinked", item.isLinked)
+                        .put("cachedModInfoResolved", item.cachedModInfoResolved)
+                    if (item.error != null) obj.put("error", item.error)
+                    item.cachedClassifiedId?.let { obj.put("cachedClassifiedId", it) }
+                    item.cachedEngine?.let { obj.put("cachedEngine", it.name) }
+                    item.cachedHasMod?.let { obj.put("cachedHasMod", it) }
+                    item.cachedModInfo?.let { m ->
+                        val mObj = JSONObject()
+                            .put("version", m.version)
+                            .put("fileId", m.fileId)
+                            .put("baseFileId", m.baseFileId)
+                            .put("fileName", m.fileName)
+                            .put("uploadedAt", m.uploadedAt)
+                            .put("source", m.source)
+                            .put("installedAtMs", m.installedAtMs)
+                            .put("kind", m.kind)
+                            .put("group", m.group)
+                        if (m.baseVersion != null) mObj.put("baseVersion", m.baseVersion)
+                        obj.put("cachedModInfo", mObj)
+                    }
+                    item.cachedIconFingerprint?.let { obj.put("cachedIconFingerprint", it) }
+                    item.cachedHasLocalCnMarkers?.let { obj.put("cachedHasLocalCnMarkers", it) }
+                    item.cachedHasExplicitNonCnEdition?.let { obj.put("cachedHasExplicitNonCnEdition", it) }
+                    itemsArr.put(obj)
+                }
+                root.put("items", itemsArr)
+
+                val snapObj = JSONObject()
+                for ((k, sig) in snapCopy) {
+                    val extraArr = JSONArray()
+                    for (e in sig.extraMetadataFingerprints) extraArr.put(e)
+                    val saveArr = JSONArray()
+                    for (e in sig.saveDirEntries) saveArr.put(e)
+                    snapObj.put(
+                        k,
+                        JSONObject()
+                            .put("dirModified", sig.dirModified)
+                            .put("launchIniName", sig.launchIniName)
+                            .put("launchIniModified", sig.launchIniModified)
+                            .put("launchIniLength", sig.launchIniLength)
+                            .put("modVersionIniName", sig.modVersionIniName)
+                            .put("modVersionIniModified", sig.modVersionIniModified)
+                            .put("modVersionIniLength", sig.modVersionIniLength)
+                            .put("system3IniName", sig.system3IniName)
+                            .put("system3IniModified", sig.system3IniModified)
+                            .put("system3IniLength", sig.system3IniLength)
+                            .put("extraMetadataFingerprints", extraArr)
+                            .put("iconName", sig.iconName)
+                            .put("iconModified", sig.iconModified)
+                            .put("iconLength", sig.iconLength)
+                            .put("modMetaModified", sig.modMetaModified)
+                            .put("modMetaLength", sig.modMetaLength)
+                            .put("journalModified", sig.journalModified)
+                            .put("journalLength", sig.journalLength)
+                            .put("saveDirModified", sig.saveDirModified)
+                            .put("saveDirEntries", saveArr)
+                            .put("selectedBootEntry", sig.selectedBootEntry)
+                    )
+                }
+                root.put("diskSnapshot", snapObj)
+
+                val payload = root.toString()
+                synchronized(cacheFileLock) {
+                    if (cacheGeneration.get() != gen) return@execute
+                    tmpFile.writeText(payload, Charsets.UTF_8)
+                    if (!tmpFile.renameTo(cacheFile)) {
+                        cacheFile.writeText(payload, Charsets.UTF_8)
+                        tmpFile.delete()
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w("GameList", "Failed to persist startup cache", t)
+            }
+        }
+    }
+
+    private data class ScannedGameDir(
+        val dir: File,
+        val homedir: File,
+        val isLinked: Boolean,
+        val prelistedChildren: Array<File>? = null
+    )
+
+    private fun linkedHomeDir(): File = File(appContext.filesDir, ".xsystem4")
+
+    private fun scanInstalledDirectories(roots: List<File>): List<ScannedGameDir> {
         val shared = AppStorage.publicGamesRoot(appContext)
         val privateNames = HashSet<String>()
-        val result = ArrayList<Pair<File, File>>()
-        for (root in AppStorage.gameScanRoots(appContext, roots)) {
+        val seenCanonicalPaths = HashSet<String>()
+        val result = ArrayList<ScannedGameDir>()
+        val scanRoots = AppStorage.gameScanRoots(appContext, roots)
+        for (root in scanRoots) {
             val homedir = File(root, ".xsystem4")
             for (game in root.listFiles().orEmpty()) {
                 if (game.name.startsWith(".") || !game.isDirectory || game.absolutePath in uninstallingPaths) continue
                 val key = AppStorage.gameDirectoryKey(game.name)
                 if (root == shared && key in privateNames) continue
                 if (root != shared) privateNames.add(key)
-                result.add(game to homedir)
+                seenCanonicalPaths.add(LinkedGameStorage.normalizePath(game))
+                result.add(ScannedGameDir(game, homedir, isLinked = false))
+            }
+        }
+        val linkedHome = linkedHomeDir()
+        scannedLinkedStateGen = LinkedGameStorage.stateGeneration()
+        for (linked in LinkedGameStorage.resolveLinkedGameDirsWithChildren(appContext, scanRoots)) {
+            val linkedDir = linked.dir
+            if (linkedDir.absolutePath in uninstallingPaths) continue
+            val norm = LinkedGameStorage.normalizePath(linkedDir)
+            if (seenCanonicalPaths.add(norm)) {
+                result.add(ScannedGameDir(linkedDir, linkedHome, isLinked = true, prelistedChildren = linked.prelistedChildren))
             }
         }
         return result
     }
 
+    private fun isDetectedGameDirectory(dir: File): Boolean =
+        GameCatalog.isSystem3xGameDir(dir) || resolveLaunchIniFile(dir).exists()
+
     private fun resolveSaveDirFor(dir: File): File = Item.resolveSaveDir(appContext, dir)
 
     private fun recordItemSignature(item: Item) {
         val next = HashMap(diskSnapshot)
-        next[item.path.absolutePath] = computeDirSignature(item.path, item.savedir ?: resolveSaveDirFor(item.path))
+        val bootEntry = System4BootEntry.getSelectedEntry(appContext, item.path)
+        next[item.path.absolutePath] = computeDirSignature(
+            item.path,
+            item.savedir ?: resolveSaveDirFor(item.path),
+            selectedBootEntry = bootEntry,
+            prelistedChildren = null
+        )
         diskSnapshot = next
     }
 
@@ -748,81 +1293,318 @@ class GameList(activity: Activity) {
     class InstallFailureException(val msgId: Int) : Exception()
 
     init {
-        val discovered = discoverMountedStorageDirs(knownRoots = emptySet(), createDummyIfEmpty = true)
-        for ((storagePath, _) in discovered) {
-            storageDirs.add(storagePath)
-            Rance10InstanceManager.cleanupStaleCloneStaging(storagePath)
+        if (initialScanAsync) {
+            loadStartupCache()
+        } else {
+            val discovered = discoverMountedStorageDirs(knownRoots = emptySet(), createDummyIfEmpty = true)
+            for ((storagePath, _) in discovered) {
+                storageDirs.add(storagePath)
+                Rance10InstanceManager.cleanupStaleCloneStaging(storagePath)
+            }
+            val scannedEntries = scanInstalledDirectories(storageDirs)
+            val initialSnap = HashMap<String, DirSignature>(scannedEntries.size)
+            for (entry in scannedEntries) {
+                val children = entry.prelistedChildren ?: entry.dir.listFiles().orEmpty()
+                if (!entry.isLinked &&
+                    children.none { it.name == AppStorage.NOMEDIA } &&
+                    isDetectedGameDirectoryFromChildren(entry.dir, children)
+                ) {
+                    AppStorage.ensureNoMediaForGameDirectory(appContext, entry.dir)
+                }
+                val item = Item.fromDirectory(entry.dir, entry.homedir, context, isLinked = entry.isLinked, prelistedChildren = children)
+                items.add(item)
+                val bootEntry = System4BootEntry.getSelectedEntry(appContext, entry.dir)
+                initialSnap[item.path.absolutePath] = computeDirSignature(
+                    item.path,
+                    item.savedir ?: resolveSaveDirFor(item.path),
+                    selectedBootEntry = bootEntry,
+                    prelistedChildren = if (item.icon != null && children.none { it.name == item.icon.name }) null else children
+                )
+            }
+            itemsSnapshot = items.toList()
+            diskSnapshot = initialSnap
+            scheduleStartupCachePersist()
         }
-        for ((path, homedir) in scanInstalledDirectories(storageDirs)) {
-            items.add(Item.fromDirectory(path, homedir, context))
-        }
-        val initialSnap = HashMap<String, DirSignature>(items.size)
-        for (item in items) {
-            initialSnap[item.path.absolutePath] = computeDirSignature(item.path, item.savedir ?: resolveSaveDirFor(item.path))
-        }
-        diskSnapshot = initialSnap
     }
+
+    fun refreshLinkedPathsNow() {
+        val scanned = scanInstalledDirectories(ensureStorageDirs())
+        val existingByPath = HashMap<String, Item>(items.size)
+        for (item in items) {
+            existingByPath[item.path.absolutePath] = item
+        }
+        val nextItems = ArrayList<Item>(scanned.size)
+        val nextSnap = HashMap<String, DirSignature>(scanned.size)
+        for (entry in scanned) {
+            val key = entry.dir.absolutePath
+            val prev = existingByPath[key]
+            val children = entry.prelistedChildren ?: entry.dir.listFiles().orEmpty()
+            val item = if (prev != null && prev.isLinked == entry.isLinked) {
+                prev
+            } else {
+                Item.fromDirectory(entry.dir, entry.homedir, context, isLinked = entry.isLinked, prelistedChildren = children)
+            }
+            nextItems.add(item)
+            val bootEntry = System4BootEntry.getSelectedEntry(appContext, entry.dir)
+            nextSnap[key] = computeDirSignature(
+                entry.dir,
+                item.savedir ?: resolveSaveDirFor(entry.dir),
+                selectedBootEntry = bootEntry,
+                prelistedChildren = if (item.icon != null && children.none { it.name == item.icon.name }) null else children
+            )
+        }
+        items.clear()
+        items.addAll(nextItems)
+        diskSnapshot = nextSnap
+        bumpDataVersion()
+    }
+
+    fun removeLinkedEntry(path: String, type: LinkedEntryType): Boolean {
+        val removed = LinkedGameStorage.removeEntry(appContext, path, type)
+        if (!removed) return false
+        scannedLinkedStateGen = LinkedGameStorage.stateGeneration()
+        val scanRoots = AppStorage.gameScanRoots(appContext, ensureStorageDirs())
+        val remainingLinkedNorms = LinkedGameStorage.resolveLinkedGameDirs(appContext, scanRoots)
+            .mapTo(HashSet()) { LinkedGameStorage.normalizePath(it) }
+        val removedKeys = ArrayList<String>()
+        items.removeAll { item ->
+            if (!item.isLinked) return@removeAll false
+            val itemNorm = LinkedGameStorage.normalizePath(item.path)
+            val shouldRemove = itemNorm !in remainingLinkedNorms
+            if (shouldRemove) {
+                removedKeys.add(item.path.absolutePath)
+            }
+            shouldRemove
+        }
+        if (removedKeys.isNotEmpty()) {
+            val nextSnap = HashMap(diskSnapshot)
+            for (k in removedKeys) {
+                nextSnap.remove(k)
+            }
+            diskSnapshot = nextSnap
+        }
+        bumpDataVersion()
+        return true
+    }
+
+    fun linkDirectoryAsync(
+        dir: File,
+        expectedAinName: String? = null,
+        targetGameId: String? = null,
+        onResult: (LinkApplyResult) -> Unit
+    ) {
+        scope.launch {
+            val (result, builtItems, newSnaps) = withContext(Dispatchers.IO) {
+                val res = LinkedGameStorage.linkDirectory(
+                    context = appContext,
+                    dir = dir,
+                    expectedAinName = expectedAinName,
+                    targetGameId = targetGameId
+                )
+                if (res.error != null) {
+                    Triple(res, emptyList<Item>(), emptyMap<String, DirSignature>())
+                } else {
+                    val homedir = linkedHomeDir()
+                    val created = ArrayList<Item>(res.addedGames.size)
+                    val snaps = HashMap<String, DirSignature>(res.addedGames.size)
+                    for (g in res.addedGames) {
+                        val canonicalGame = File(LinkedGameStorage.normalizePath(g))
+                        val children = canonicalGame.listFiles().orEmpty()
+                        val item = Item.fromDirectory(canonicalGame, homedir, context, isLinked = true, prelistedChildren = children)
+                        created.add(item)
+                        val bootEntry = System4BootEntry.getSelectedEntry(appContext, canonicalGame)
+                        snaps[canonicalGame.absolutePath] = computeDirSignature(
+                            canonicalGame,
+                            item.savedir ?: resolveSaveDirFor(canonicalGame),
+                            selectedBootEntry = bootEntry,
+                            prelistedChildren = children
+                        )
+                    }
+                    Triple(res, created, snaps)
+                }
+            }
+            if (result.error == null && builtItems.isNotEmpty()) {
+                val nextSnap = HashMap(diskSnapshot)
+                var changed = false
+                for (created in builtItems) {
+                    val norm = LinkedGameStorage.normalizePath(created.path)
+                    val existingIdx = items.indexOfFirst { LinkedGameStorage.normalizePath(it.path) == norm }
+                    if (existingIdx >= 0) {
+                        if (items[existingIdx].isLinked) {
+                            items[existingIdx] = created
+                            nextSnap[created.path.absolutePath] =
+                                newSnaps[created.path.absolutePath] ?: computeDirSignature(created.path, created.savedir)
+                            changed = true
+                        }
+                    } else {
+                        items.add(created)
+                        nextSnap[created.path.absolutePath] =
+                            newSnaps[created.path.absolutePath] ?: computeDirSignature(created.path, created.savedir)
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    diskSnapshot = nextSnap
+                    bumpDataVersion()
+                }
+                lastInstalledItem = builtItems.firstOrNull()
+            }
+            onResult(result)
+        }
+    }
+
+    private data class DiskSyncResult(
+        val newStorageDirs: List<File>,
+        val rebuiltItems: List<Item>,
+        val newSnap: Map<String, DirSignature>,
+        val itemsChanged: Boolean
+    )
 
     fun syncFromDiskAsync(onChanged: () -> Unit) {
         if (installState !is InstallState.Idle || installJob?.isActive == true || isRestoringMod) return
+        syncChangeCallbacks.add(onChanged)
         if (syncJob?.isActive == true) return
         val startVersion = dataVersion
+        val runMaintenance = needsInitialMaintenance
         val prevRoots = storageDirs.map { it.absolutePath }
-        val prevRootSet = prevRoots.toHashSet()
+        val prevRootSet = if (runMaintenance) emptySet() else prevRoots.toHashSet()
         val existingByPath = HashMap<String, Item>(items.size)
         for (item in items) {
             existingByPath[item.path.absolutePath] = item
         }
         val prevSnap = diskSnapshot
         syncJob = scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                val discovered = discoverMountedStorageDirs(knownRoots = prevRootSet, createDummyIfEmpty = false)
-                val newStorageDirs = discovered.map { it.first }
-                val newRootPaths = newStorageDirs.map { it.absolutePath }
-                val scannedEntries = scanInstalledDirectories(newStorageDirs)
-                val newSnap = HashMap<String, DirSignature>()
-                for ((path, _) in scannedEntries) {
-                    val saveDir = existingByPath[path.absolutePath]?.savedir ?: resolveSaveDirFor(path)
-                    newSnap[path.absolutePath] = computeDirSignature(path, saveDir)
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val discovered = discoverMountedStorageDirs(knownRoots = prevRootSet, createDummyIfEmpty = runMaintenance)
+                    val newStorageDirs = discovered.map { it.first }
+                    if (runMaintenance) {
+                        for (storagePath in newStorageDirs) {
+                            Rance10InstanceManager.cleanupStaleCloneStaging(storagePath)
+                        }
+                    }
+                    val newRootPaths = newStorageDirs.map { it.absolutePath }
+                    val scannedEntries = scanInstalledDirectories(newStorageDirs)
+                    val newSnap = HashMap<String, DirSignature>(scannedEntries.size)
+                    val listedByPath = HashMap<String, Array<out File>>(scannedEntries.size)
+                    var linkedFlagChanged = false
+                    var needsItemRevalidation = false
+                    for (entry in scannedEntries) {
+                        val path = entry.dir
+                        val children = entry.prelistedChildren ?: path.listFiles().orEmpty()
+                        listedByPath[path.absolutePath] = children
+                        if (!entry.isLinked &&
+                            children.none { it.name == AppStorage.NOMEDIA } &&
+                            isDetectedGameDirectoryFromChildren(path, children)
+                        ) {
+                            AppStorage.ensureNoMediaForGameDirectory(appContext, path)
+                        }
+                        val existing = existingByPath[path.absolutePath]
+                        if (existing != null && existing.isLinked != entry.isLinked) {
+                            linkedFlagChanged = true
+                        }
+                        if (existing != null && (existing.error != null || (existing.icon != null && !existing.icon.isFile))) {
+                            needsItemRevalidation = true
+                        }
+                        val saveDir = existing?.savedir ?: resolveSaveDirFor(path)
+                        val bootEntry = System4BootEntry.getSelectedEntry(appContext, path)
+                        newSnap[path.absolutePath] = computeDirSignature(path, saveDir, bootEntry, children)
+                    }
+                    val itemsUnchanged = !linkedFlagChanged &&
+                        !needsItemRevalidation &&
+                        newSnap == prevSnap &&
+                        newSnap.size == existingByPath.size
+                    if (itemsUnchanged && newRootPaths == prevRoots) {
+                        return@withContext null
+                    }
+                    val rebuilt = ArrayList<Item>(scannedEntries.size)
+                    val ctx = context
+                    var anyItemDiff = linkedFlagChanged || scannedEntries.size != existingByPath.size
+                    for (entry in scannedEntries) {
+                        val dir = entry.dir
+                        val homedir = entry.homedir
+                        val key = dir.absolutePath
+                        val prevItem = existingByPath[key]
+                        val prevIconMissing = prevItem?.icon != null && !prevItem.icon.isFile
+                        val prevReusable = prevItem != null &&
+                            prevItem.isLinked == entry.isLinked &&
+                            prevItem.error == null &&
+                            !prevIconMissing &&
+                            prevSnap[key] == newSnap[key]
+                        if (prevReusable) {
+                            rebuilt.add(prevItem!!)
+                        } else {
+                            val children = listedByPath[key]
+                            val rebuiltItem = Item.fromDirectory(dir, homedir, ctx, isLinked = entry.isLinked, prelistedChildren = children)
+                            rebuilt.add(rebuiltItem)
+                            if (prevIconMissing ||
+                                prevItem != rebuiltItem ||
+                                prevItem.cachedClassifiedId != rebuiltItem.cachedClassifiedId ||
+                                prevItem.cachedEngine != rebuiltItem.cachedEngine ||
+                                prevItem.cachedHasMod != rebuiltItem.cachedHasMod ||
+                                prevItem.cachedModInfo != rebuiltItem.cachedModInfo ||
+                                prevItem.cachedIconFingerprint != rebuiltItem.cachedIconFingerprint ||
+                                prevItem.cachedHasLocalCnMarkers != rebuiltItem.cachedHasLocalCnMarkers ||
+                                prevItem.cachedHasExplicitNonCnEdition != rebuiltItem.cachedHasExplicitNonCnEdition
+                            ) {
+                                anyItemDiff = true
+                            }
+                            // Refresh signature in case Item.fromDirectory extracted .xsystem4.ico or created savedir.
+                            val bootEntry = System4BootEntry.getSelectedEntry(appContext, dir)
+                            val postChildren = if (rebuiltItem.icon != null && children?.none { it.name == rebuiltItem.icon.name } == true) {
+                                null
+                            } else {
+                                children
+                            }
+                            newSnap[key] = computeDirSignature(
+                                dir,
+                                rebuiltItem.savedir ?: resolveSaveDirFor(dir),
+                                bootEntry,
+                                postChildren
+                            )
+                        }
+                    }
+                    DiskSyncResult(newStorageDirs, rebuilt, newSnap, anyItemDiff)
                 }
-                if (newRootPaths == prevRoots && newSnap == prevSnap && newSnap.size == existingByPath.size) {
-                    return@withContext null
+                val callbacks = ArrayList(syncChangeCallbacks)
+                syncChangeCallbacks.clear()
+                if (runMaintenance) {
+                    needsInitialMaintenance = false
                 }
-                val rebuilt = ArrayList<Item>(scannedEntries.size)
-                val ctx = context
-                for ((dir, homedir) in scannedEntries) {
-                    val key = dir.absolutePath
-                    val prevItem = existingByPath[key]
-                    if (prevItem != null && prevSnap[key] == newSnap[key]) {
-                        rebuilt.add(prevItem)
-                    } else {
-                        val rebuiltItem = Item.fromDirectory(dir, homedir, ctx)
-                        rebuilt.add(rebuiltItem)
-                        // Refresh signature in case Item.fromDirectory extracted .xsystem4.ico or created savedir.
-                        newSnap[key] = computeDirSignature(dir, rebuiltItem.savedir ?: resolveSaveDirFor(dir))
+                if (result != null &&
+                    dataVersion == startVersion &&
+                    installState is InstallState.Idle &&
+                    installJob?.isActive != true &&
+                    !isRestoringMod
+                ) {
+                    hasCompletedInitialDiskScan = true
+                    storageDirs.clear()
+                    storageDirs.addAll(result.newStorageDirs)
+                    items.clear()
+                    items.addAll(result.rebuiltItems)
+                    diskSnapshot = result.newSnap
+                    bumpDataVersion()
+                    if (result.itemsChanged) {
+                        for (cb in callbacks) {
+                            cb()
+                        }
+                    }
+                } else if (result == null && dataVersion == startVersion) {
+                    hasCompletedInitialDiskScan = true
+                    if (!cachePersistedForCurrentVersion) {
+                        scheduleStartupCachePersist()
                     }
                 }
-                Triple(newStorageDirs, rebuilt, newSnap)
-            }
-            if (result != null &&
-                dataVersion == startVersion &&
-                installState is InstallState.Idle &&
-                installJob?.isActive != true &&
-                !isRestoringMod
-            ) {
-                storageDirs.clear()
-                storageDirs.addAll(result.first)
-                items.clear()
-                items.addAll(result.second)
-                diskSnapshot = result.third
-                bumpDataVersion()
-                onChanged()
+            } catch (e: CancellationException) {
+                syncChangeCallbacks.clear()
+                throw e
             }
         }
     }
 
     fun close() {
         if (installState !is InstallState.Installing && installJob?.isActive != true && !isRestoringMod) {
+            isClosed = true
             observer = null
             scope.cancel()
         }
@@ -970,7 +1752,7 @@ class GameList(activity: Activity) {
         targetGameId: String = GameCatalog.ID_RANCE10
     ) {
         if (installState is InstallState.Installing || installJob?.isActive == true) return
-        val storagePath = storageDirs[0]
+        val storagePath = primaryStorageDir()
         val resolvedStaging = java.util.concurrent.atomic.AtomicReference<File?>(null)
         val prevBarrier = retiringBarrierJob
         val (sessionGen, abortHandle) = beginInstallSession(
@@ -1017,7 +1799,10 @@ class GameList(activity: Activity) {
                                 }
                             }
                         }
-                    )
+                    ).also { installedDir ->
+                        AppStorage.ensureNoMediaForPublicStorage(appContext)
+                        AppStorage.ensureNoMediaForGameDirectory(appContext, installedDir)
+                    }
                 }
                 val homedir = File(storagePath, ".xsystem4")
                 val created = Item.fromDirectory(path, homedir, context)
@@ -1068,7 +1853,9 @@ class GameList(activity: Activity) {
         }
         for (item in items) {
             names.add(item.path.name)
+            item.savedir?.name?.let { names.add(it.removeSuffix(Item.DAISENGOKU_SAVE_DIR_SUFFIX)) }
         }
+        names.addAll(LinkedGameStorage.reservedSaveDirNames(appContext))
         return names
     }
 
@@ -1164,7 +1951,10 @@ class GameList(activity: Activity) {
                         },
                         extraUsedNames = extraUsedNames,
                         onFinalDirCommitted = { committedDirRef.set(it) }
-                    )
+                    ).also { clonedDir ->
+                        AppStorage.ensureNoMediaForPublicStorage(appContext)
+                        AppStorage.ensureNoMediaForGameDirectory(appContext, clonedDir)
+                    }
                 }
                 committedDirRef.set(null)
                 val homedir = File(parentDir, ".xsystem4")
@@ -1197,7 +1987,18 @@ class GameList(activity: Activity) {
     }
 
     internal fun cloneInstallRoot(sourceItem: Item): File =
-        AppStorage.publicGamesRoot(appContext) ?: sourceItem.path.parentFile ?: storageDirs[0]
+        if (sourceItem.isLinked) {
+            AppStorage.publicGamesRoot(appContext) ?: primaryStorageDir()
+        } else {
+            AppStorage.publicGamesRoot(appContext) ?: sourceItem.path.parentFile ?: primaryStorageDir()
+        }
+
+    private fun writableStagingRootFor(targetItem: Item): File =
+        if (targetItem.isLinked) {
+            ensureStorageDirs().firstOrNull() ?: appContext.cacheDir
+        } else {
+            targetItem.path.parentFile ?: primaryStorageDir()
+        }
 
     fun installDirectory(
         uri: Uri,
@@ -1215,7 +2016,7 @@ class GameList(activity: Activity) {
         )
         installJob = scope.launch {
             try {
-                val storage = storageDirs[0]
+                val storage = primaryStorageDir()
                 val path = withContext(Dispatchers.IO) {
                     try {
                         prevBarrier?.join()
@@ -1259,6 +2060,8 @@ class GameList(activity: Activity) {
                         pruneRedundantBaseBloat(imported)
                     }
                     maybeRecordPreinstalledModMeta(imported, uri)
+                    AppStorage.ensureNoMediaForPublicStorage(appContext)
+                    AppStorage.ensureNoMediaForGameDirectory(appContext, imported)
                     imported
                 }
                 val created = Item.fromDirectory(path, File(storage, ".xsystem4"), context)
@@ -1295,7 +2098,7 @@ class GameList(activity: Activity) {
         val mainHandler = Handler(Looper.getMainLooper())
         installJob = scope.launch {
             try {
-                val storagePath = storageDirs[0]
+                val storagePath = primaryStorageDir()
                 val path = withContext(Dispatchers.IO) {
                     try {
                         prevBarrier?.join()
@@ -1321,6 +2124,8 @@ class GameList(activity: Activity) {
                         }
                     }
                     maybeRecordPreinstalledModMeta(extracted, uri)
+                    AppStorage.ensureNoMediaForPublicStorage(appContext)
+                    AppStorage.ensureNoMediaForGameDirectory(appContext, extracted)
                     extracted
                 }
                 val homedir = File(storagePath, ".xsystem4")
@@ -2042,6 +2847,30 @@ class GameList(activity: Activity) {
     fun uninstallAsync(item: Item, onDone: (deleted: Boolean) -> Unit): Boolean {
         val key = item.path.absolutePath
         if (!uninstallingPaths.add(key)) return false
+        if (item.isLinked) {
+            // SAFETY: NEVER delete files on disk for externally linked games.
+            backgroundCleanupScope.launch {
+                val unlinked = try {
+                    withContext(Dispatchers.IO) {
+                        LinkedGameStorage.unlinkGamePath(appContext, item.path)
+                    }
+                } catch (t: Throwable) {
+                    Log.w("GameList", "unlink failed: ${item.path}", t)
+                    false
+                } finally {
+                    uninstallingPaths.remove(key)
+                }
+                if (unlinked) {
+                    System4BootEntry.clearSelectedEntry(appContext, item.path)
+                    GameTextEncoding.clear(appContext, item.path)
+                    items.removeAll { it.path.absolutePath == key }
+                    removeItemSignature(key)
+                    bumpDataVersion()
+                }
+                onDone(unlinked)
+            }
+            return true
+        }
         backgroundCleanupScope.launch {
             var deleted: Boolean
             try {
@@ -2142,6 +2971,7 @@ class GameList(activity: Activity) {
     fun restoreMod(item: Item): Boolean {
         if (installState is InstallState.Installing || installJob?.isActive == true || isRestoringMod) return false
         if (!canRestoreVanilla(item)) return false
+        if (item.isLinked && !LinkedGameStorage.isDirectoryWritable(item.path)) return false
         isRestoringMod = true
         return try {
             restoreVanillaFromMod(item.path)
@@ -2165,11 +2995,18 @@ class GameList(activity: Activity) {
         isRestoringMod = true
         backgroundCleanupScope.launch {
             val ok = try {
-                withContext(Dispatchers.IO) {
-                    restoreVanillaFromMod(item.path)
+                val writable = withContext(Dispatchers.IO) {
+                    if (item.isLinked && !LinkedGameStorage.isDirectoryWritable(item.path)) {
+                        false
+                    } else {
+                        restoreVanillaFromMod(item.path)
+                        true
+                    }
                 }
-                refreshTargetItemInList(item)
-                true
+                if (writable) {
+                    refreshTargetItemInList(item)
+                }
+                writable
             } catch (e: Throwable) {
                 Log.e("GameList", "Failed to restore vanilla game", e)
                 false
@@ -2196,13 +3033,16 @@ class GameList(activity: Activity) {
             targetGameId = gameId
         )
         installJob = scope.launch {
-            val storage = targetItem.path.parentFile ?: storageDirs[0]
+            val storage = writableStagingRootFor(targetItem)
             var staging: File? = null
             try {
                 withContext(Dispatchers.IO) {
                     try {
                         prevBarrier?.join()
                     } catch (_: Throwable) {
+                    }
+                    if (targetItem.isLinked && !LinkedGameStorage.isDirectoryWritable(targetItem.path)) {
+                        throw InstallFailureException(R.string.linked_path_read_only_error)
                     }
                     val prevInfo = InstalledModInfo.readOrInfer(targetItem.path)
                     val srcLabel = resolveUriDisplayName(uri)
@@ -2288,13 +3128,16 @@ class GameList(activity: Activity) {
         )
         val mainHandler = Handler(Looper.getMainLooper())
         installJob = scope.launch {
-            val storagePath = targetItem.path.parentFile ?: storageDirs[0]
+            val storagePath = writableStagingRootFor(targetItem)
             val tempDir = File(storagePath, ".mod_install_temp_$sessionGen")
             try {
                 withContext(Dispatchers.IO) {
                     try {
                         prevBarrier?.join()
                     } catch (_: Throwable) {
+                    }
+                    if (targetItem.isLinked && !LinkedGameStorage.isDirectoryWritable(targetItem.path)) {
+                        throw InstallFailureException(R.string.linked_path_read_only_error)
                     }
                     val myJob = kotlin.coroutines.coroutineContext[Job]
                     val prevInfo = InstalledModInfo.readOrInfer(targetItem.path)
@@ -2406,7 +3249,7 @@ class GameList(activity: Activity) {
         } else {
             targetVer
         }
-        val storagePath = targetItem.path.parentFile ?: storageDirs[0]
+        val storagePath = writableStagingRootFor(targetItem)
         val prevBarrier = retiringBarrierJob
         val (sessionGen, abortHandle) = beginInstallSession(
             notifTitle = context.getString(
@@ -2433,6 +3276,9 @@ class GameList(activity: Activity) {
                     try {
                         prevBarrier?.join()
                     } catch (_: Throwable) {
+                    }
+                    if (targetItem.isLinked && !LinkedGameStorage.isDirectoryWritable(targetItem.path)) {
+                        throw InstallFailureException(R.string.linked_path_read_only_error)
                     }
                     val myJob = kotlin.coroutines.coroutineContext[Job]
                     for ((idx, release) in steps.withIndex()) {
@@ -2558,7 +3404,7 @@ class GameList(activity: Activity) {
         targetItem.invalidateMetadataCache()
         val idx = items.indexOfFirst { it.path == targetItem.path }
         if (idx >= 0) {
-            val refreshed = Item.fromDirectory(targetItem.path, targetItem.homedir, context)
+            val refreshed = Item.fromDirectory(targetItem.path, targetItem.homedir, context, isLinked = targetItem.isLinked)
             items[idx] = refreshed
             recordItemSignature(refreshed)
             bumpDataVersion()
@@ -3029,8 +3875,9 @@ internal fun isBaseInstallBloatRelPath(relPath: String, skipPatchSubdir: Boolean
     return matchSeg(segments.last().lowercase())
 }
 
-internal fun resolveLaunchIniFile(dir: File): File {
-    val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
+@JvmOverloads
+internal fun resolveLaunchIniFile(dir: File, prelistedFiles: List<File>? = null): File {
+    val files = prelistedFiles ?: dir.listFiles()?.filter { it.isFile }.orEmpty()
     val hasHaruCnAin = files.any { it.name.equals("haru_c.ain", ignoreCase = true) }
     val hasChsTbl = files.any { it.name.equals("CHS.TBL", ignoreCase = true) }
     fun findIni(name: String): File? = files.firstOrNull { it.name == name }
@@ -3308,8 +4155,9 @@ internal fun mergeGalzooCompanionData(
     }
 }
 
-internal fun isSystem4GameRoot(dir: File): Boolean {
-    val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
+@JvmOverloads
+internal fun isSystem4GameRoot(dir: File, prelistedFiles: List<File>? = null): Boolean {
+    val files = prelistedFiles ?: dir.listFiles()?.filter { it.isFile }.orEmpty()
     val fileNames = files.map { it.name }
     val hasIni = fileNames.any { GameCatalog.isSystem4LaunchIni(it) }
     val hasAin = fileNames.any {

@@ -305,9 +305,12 @@ object GameCatalog {
     }
 
     @JvmStatic
-    fun hasLocalChineseMarkers(dir: File?): Boolean {
-        if (dir == null || !dir.isDirectory) return false
-        val children = dir.listFiles().orEmpty()
+    fun hasLocalChineseMarkers(dir: File?): Boolean =
+        hasLocalChineseMarkers(dir, prelistedChildren = null)
+
+    internal fun hasLocalChineseMarkers(dir: File?, prelistedChildren: Array<out File>?): Boolean {
+        if (dir == null || (prelistedChildren == null && !dir.isDirectory)) return false
+        val children = prelistedChildren ?: dir.listFiles().orEmpty()
         val files = children.filter { it.isFile }
         val hasCnAssetDir = children.any { it.isDirectory && it.name.equals("NSPic", ignoreCase = true) }
         return hasCnAssetDir ||
@@ -339,9 +342,17 @@ object GameCatalog {
     )
 
     @JvmStatic
-    fun hasExplicitNonChineseEdition(dir: File?): Boolean {
-        if (dir == null || !dir.isDirectory) return false
-        val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
+    fun hasExplicitNonChineseEdition(dir: File?): Boolean =
+        hasExplicitNonChineseEdition(dir, prelistedFiles = null, preParsedIniFile = null, preParsedIni = null)
+
+    internal fun hasExplicitNonChineseEdition(
+        dir: File?,
+        prelistedFiles: List<File>?,
+        preParsedIniFile: File? = null,
+        preParsedIni: System40Ini? = null
+    ): Boolean {
+        if (dir == null || (prelistedFiles == null && !dir.isDirectory)) return false
+        val files = prelistedFiles ?: dir.listFiles()?.filter { it.isFile }.orEmpty()
         val sys3Ini = files.firstOrNull { it.name.equals("system3.ini", true) }
         if (sys3Ini != null && sys3Ini.length() <= 256L * 1024L) {
             val rawId = runCatching { rawLegacySystem3GameId(sys3Ini.readBytes()) }.getOrNull()
@@ -362,7 +373,12 @@ object GameCatalog {
         for (iniName in listOf("AliceStart.ini", "System40.ini")) {
             val iniFile = files.firstOrNull { it.name.equals(iniName, true) } ?: continue
             if (iniFile.length() > 256L * 1024L) continue
-            val title = runCatching { System40Ini.parse(iniFile).gameName }.getOrNull()?.trim().orEmpty()
+            val parsed = if (preParsedIniFile != null && preParsedIni != null && iniFile.name == preParsedIniFile.name) {
+                preParsedIni
+            } else {
+                runCatching { System40Ini.parse(iniFile) }.getOrNull()
+            }
+            val title = parsed?.gameName?.trim().orEmpty()
             if (title.isEmpty()) continue
             val hasCjk = title.any { ch -> ch in '\u4E00'..'\u9FFF' || ch in '\u3040'..'\u30FF' }
             if (!hasCjk) {
@@ -460,32 +476,141 @@ object GameCatalog {
             )
     }
 
-    private fun hasSystem4Markers(fileNames: Collection<String>): Boolean = fileNames.any {
-        isSystem4CodeFile(it, fileNames) || isSystem4LaunchIni(it)
+    private class ClassifyFileNamesContext(
+        val fileNames: Collection<String>,
+        val hasSystem4: Boolean,
+        val hasSystem35: Boolean,
+        val hasLegacySystem3: Boolean
+    ) {
+        val isSystem3x: Boolean = !hasSystem4 && (hasSystem35 || hasLegacySystem3)
+        val isLegacySystem3: Boolean = hasLegacySystem3 && !hasSystem4 && !hasSystem35
+        var nfkcCache: HashMap<String, String>? = null
+    }
+
+    private class ThreadNormalizeCache {
+        var lastRawNfkcIn: String? = null
+        var lastRawNfkcOut: String = ""
+        var lastRepairedNfkcIn: String? = null
+        var lastRepairedNfkcOut: String = ""
+    }
+
+    private val classifyFileNamesContext = ThreadLocal<ClassifyFileNamesContext?>()
+    private val threadNormCache = ThreadLocal.withInitial { ThreadNormalizeCache() }
+
+    private fun isPureAscii(s: String): Boolean {
+        for (i in 0 until s.length) {
+            if (s[i].code >= 0x80) return false
+        }
+        return true
+    }
+
+    private fun nfkcLowerDirect(raw: String): String {
+        if (raw.isEmpty()) return ""
+        val cache = threadNormCache.get()!!
+        if (raw == cache.lastRawNfkcIn) return cache.lastRawNfkcOut
+        val out = if (isPureAscii(raw)) {
+            raw.lowercase()
+        } else {
+            java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFKC).lowercase()
+        }
+        cache.lastRawNfkcIn = raw
+        cache.lastRawNfkcOut = out
+        return out
+    }
+
+    private fun createClassifyContext(fileNames: Collection<String>): ClassifyFileNamesContext {
+        var hasSys4Direct = false
+        var hasChsTbl = false
+        var hasNonStartChs = false
+        var hasSys35 = false
+        var hasLegacyDisk = false
+        var hasLegacyCg = false
+        for (name in fileNames) {
+            if (!hasSys4Direct && (isSystem4AinFile(name) || isSystem4LaunchIni(name))) {
+                hasSys4Direct = true
+            }
+            if (!hasChsTbl && name.equals("CHS.TBL", true)) {
+                hasChsTbl = true
+            }
+            if (!hasNonStartChs && name.endsWith(".chs", true) && !name.equals("AliceStart.CHS", true)) {
+                hasNonStartChs = true
+            }
+            if (!hasSys35 && (isSystem35Scenario(name) || name.equals("System39.ini", true) || name.equals("System39.ain", true))) {
+                hasSys35 = true
+            }
+            if (!hasLegacyDisk && (name.equals("ADISK.DAT", true) || name.equals("GDISK.DAT", true) || name.equals("AGAME.DAT", true))) {
+                hasLegacyDisk = true
+            }
+            if (!hasLegacyCg && (name.equals("ACG.DAT", true) || name.equals("ACG0.DAT", true) || name.equals("ACG3.DAT", true))) {
+                hasLegacyCg = true
+            }
+        }
+        val hasSys4 = hasSys4Direct || (hasChsTbl && hasNonStartChs)
+        return ClassifyFileNamesContext(
+            fileNames = fileNames,
+            hasSystem4 = hasSys4,
+            hasSystem35 = hasSys35,
+            hasLegacySystem3 = hasLegacyDisk && hasLegacyCg
+        )
+    }
+
+    private inline fun <T> withClassifyContext(fileNames: Collection<String>, block: (ClassifyFileNamesContext) -> T): T {
+        val existing = classifyFileNamesContext.get()
+        if (existing != null && existing.fileNames === fileNames) {
+            return block(existing)
+        }
+        val created = createClassifyContext(fileNames)
+        classifyFileNamesContext.set(created)
+        return try {
+            block(created)
+        } finally {
+            classifyFileNamesContext.set(existing)
+        }
+    }
+
+    private fun hasSystem4Markers(fileNames: Collection<String>): Boolean {
+        val ctx = classifyFileNamesContext.get()
+        if (ctx != null && ctx.fileNames === fileNames) return ctx.hasSystem4
+        return fileNames.any {
+            isSystem4CodeFile(it, fileNames) || isSystem4LaunchIni(it)
+        }
     }
 
     internal fun isSystem35Scenario(name: String): Boolean =
         name.endsWith("sa.ald", true) || name.endsWith("sa_chs.ald", true) || name.equals("adisk.ald", true)
 
-    private fun hasSystem35Markers(fileNames: Collection<String>): Boolean = fileNames.any {
-        isSystem35Scenario(it) || it.equals("System39.ini", true) || it.equals("System39.ain", true)
+    private fun hasSystem35Markers(fileNames: Collection<String>): Boolean {
+        val ctx = classifyFileNamesContext.get()
+        if (ctx != null && ctx.fileNames === fileNames) return ctx.hasSystem35
+        return fileNames.any {
+            isSystem35Scenario(it) || it.equals("System39.ini", true) || it.equals("System39.ain", true)
+        }
     }
 
-    private fun hasLegacySystem3Data(fileNames: Collection<String>): Boolean =
-        fileNames.any {
+    private fun hasLegacySystem3Data(fileNames: Collection<String>): Boolean {
+        val ctx = classifyFileNamesContext.get()
+        if (ctx != null && ctx.fileNames === fileNames) return ctx.hasLegacySystem3
+        return fileNames.any {
             it.equals("ADISK.DAT", true) || it.equals("GDISK.DAT", true) || it.equals("AGAME.DAT", true)
         } && fileNames.any {
             it.equals("ACG.DAT", true) || it.equals("ACG0.DAT", true) || it.equals("ACG3.DAT", true)
         }
+    }
 
-    fun isLegacySystem3GameFiles(fileNames: Collection<String>): Boolean =
-        hasLegacySystem3Data(fileNames) && !hasSystem4Markers(fileNames) && !hasSystem35Markers(fileNames)
+    fun isLegacySystem3GameFiles(fileNames: Collection<String>): Boolean {
+        val ctx = classifyFileNamesContext.get()
+        if (ctx != null && ctx.fileNames === fileNames) return ctx.isLegacySystem3
+        return hasLegacySystem3Data(fileNames) && !hasSystem4Markers(fileNames) && !hasSystem35Markers(fileNames)
+    }
 
     fun isLegacySystem3GameDir(dir: File?): Boolean =
         isLegacySystem3GameFiles(dir?.listFiles().orEmpty().filter { it.isFile }.map { it.name })
 
-    fun isSystem3xGameFiles(fileNames: Collection<String>): Boolean =
-        !hasSystem4Markers(fileNames) && (hasSystem35Markers(fileNames) || hasLegacySystem3Data(fileNames))
+    fun isSystem3xGameFiles(fileNames: Collection<String>): Boolean {
+        val ctx = classifyFileNamesContext.get()
+        if (ctx != null && ctx.fileNames === fileNames) return ctx.isSystem3x
+        return !hasSystem4Markers(fileNames) && (hasSystem35Markers(fileNames) || hasLegacySystem3Data(fileNames))
+    }
 
     private fun decodeLegacySystem3Ini(ini: ByteArray?): String? =
         ini?.let { ArchiveExtractor.decodeBestCjkText(it, preferGbkOnTie = false).removePrefix("\uFEFF") }
@@ -518,8 +643,9 @@ object GameCatalog {
     internal fun legacySystem3GameId(ini: ByteArray?): String? =
         rawLegacySystem3GameId(ini)?.removeSuffix("_eng")
 
-    internal fun legacySystem3Title(dir: File): String? {
-        val ini = dir.listFiles()?.firstOrNull { it.isFile && it.name.equals("system3.ini", true) }
+    internal fun legacySystem3Title(dir: File, prelistedFiles: List<File>? = null): String? {
+        val ini = (prelistedFiles ?: dir.listFiles()?.filter { it.isFile }.orEmpty())
+            .firstOrNull { it.isFile && it.name.equals("system3.ini", true) }
         return if (ini != null && ini.length() <= 256 * 1024) {
             runCatching { legacySystem3Title(ini.readBytes()) }.getOrNull()
         } else null
@@ -747,10 +873,11 @@ object GameCatalog {
         bgmFileNames: Collection<String> = emptyList(),
         readSmallFile: ((String) -> ByteArray?)? = null,
         getFileSize: ((String) -> Long?)? = null
-    ): String? {
+    ): String? = withClassifyContext(fileNames) { ctx ->
         val ainNames = fileNames.filter { it.endsWith(".ain", ignoreCase = true) }
+        val ainLowerSet = if (ainNames.isEmpty()) emptySet() else ainNames.mapTo(HashSet(ainNames.size * 2)) { it.lowercase(Locale.ROOT) }
         val sys4IniTitleLower: String by lazy {
-            if (readSmallFile == null || isSystem3xGameFiles(fileNames)) {
+            if (readSmallFile == null || ctx.isSystem3x) {
                 ""
             } else {
                 val iniName = findPreferredSystem4LaunchIni(fileNames)
@@ -761,11 +888,8 @@ object GameCatalog {
         }
         val hasNonSys39Code = ainNames.any { !it.equals("System39.ain", ignoreCase = true) } ||
             fileNames.any { it.endsWith(".chs", ignoreCase = true) && !it.equals("AliceStart.CHS", ignoreCase = true) }
-        if (ainNames.any {
-                it.equals("Rance10.ain", ignoreCase = true) ||
-                    it.equals("Rance10_EN.ain", ignoreCase = true) ||
-                    it.equals("RanceX.ain", ignoreCase = true)
-            } || (hasNonSys39Code && (
+        if ("rance10.ain" in ainLowerSet || "rance10_en.ain" in ainLowerSet || "rancex.ain" in ainLowerSet ||
+            (hasNonSys39Code && (
                 sys4IniTitleLower.contains("rance 10") ||
                     sys4IniTitleLower.contains("rance10") ||
                     sys4IniTitleLower.contains("rance x") ||
@@ -773,62 +897,49 @@ object GameCatalog {
                     sys4IniTitleLower.contains("兰斯10")
                 ))
         ) {
-            return ID_RANCE10
+            return@withClassifyContext ID_RANCE10
         }
-        if (ainNames.any {
-                it.equals("dohnadohna.ain", ignoreCase = true) ||
-                    it.equals("dohnadohna_en.ain", ignoreCase = true)
-            } || (hasNonSys39Code && (
+        if ("dohnadohna.ain" in ainLowerSet || "dohnadohna_en.ain" in ainLowerSet ||
+            (hasNonSys39Code && (
                 sys4IniTitleLower.contains("dohna dohna") ||
                     sys4IniTitleLower.contains("dohnadohna") ||
                     sys4IniTitleLower.contains("ドーナドーナ") ||
                     sys4IniTitleLower.contains("多娜多娜")
                 ))
         ) {
-            return ID_DOHNA_DOHNA
+            return@withClassifyContext ID_DOHNA_DOHNA
         }
         if (isEvenicle2RanceGameFiles(fileNames, readSmallFile)) {
-            return ID_EVENICLE2RANCE
+            return@withClassifyContext ID_EVENICLE2RANCE
         }
         if (isEvenicleRanceGameFiles(fileNames, readSmallFile)) {
-            return ID_EVENICLERANCE
+            return@withClassifyContext ID_EVENICLERANCE
         }
         if (isEvenicleGaidenGameFiles(fileNames, readSmallFile)) {
-            return ID_EVENICLEGAIDEN
+            return@withClassifyContext ID_EVENICLEGAIDEN
         }
-        if (ainNames.any {
-                it.equals("Evenicle2.ain", ignoreCase = true) ||
-                    it.equals("Evenicle2_EN.ain", ignoreCase = true)
-            }
-        ) {
-            return ID_EVENICLE2
+        if ("evenicle2.ain" in ainLowerSet || "evenicle2_en.ain" in ainLowerSet) {
+            return@withClassifyContext ID_EVENICLE2
         }
-        if (ainNames.any {
-                it.equals("Evenicle.ain", ignoreCase = true) ||
-                    it.equals("Evenicle_EN.ain", ignoreCase = true)
-            }
-        ) {
-            return ID_EVENICLE
+        if ("evenicle.ain" in ainLowerSet || "evenicle_en.ain" in ainLowerSet) {
+            return@withClassifyContext ID_EVENICLE
         }
-        if (ainNames.any {
+        if ("escalayerreboot.ain" in ainLowerSet || ainNames.any {
                 val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(it)
-                it.equals("EscalayerReboot.ain", ignoreCase = true) ||
-                    repaired.equals("EscalayerReboot.ain", ignoreCase = true) ||
+                repaired.equals("EscalayerReboot.ain", ignoreCase = true) ||
                     it.equals("エスカレイヤー・リブート.ain", ignoreCase = true) ||
                     it.equals("エスカレイヤーリブート.ain", ignoreCase = true) ||
                     repaired.equals("エスカレイヤー・リブート.ain", ignoreCase = true) ||
                     repaired.equals("エスカレイヤーリブート.ain", ignoreCase = true)
             } || (hasNonSys39Code && sys4IniTitleLower.isNotEmpty() && isEscalayerRebootAlias(sys4IniTitleLower))
         ) {
-            return ID_ESCALAYER_REBOOT
+            return@withClassifyContext ID_ESCALAYER_REBOOT
         }
         if (isRance1DigestGameFiles(fileNames, readSmallFile)) {
-            return ID_RANCE1DIGEST
+            return@withClassifyContext ID_RANCE1DIGEST
         }
-        if (ainNames.any {
-                it.equals("Rance01.ain", ignoreCase = true) ||
-                    it.equals("Rance01_EN.ain", ignoreCase = true)
-            } || fileNames.any {
+        if ("rance01.ain" in ainLowerSet || "rance01_en.ain" in ainLowerSet ||
+            fileNames.any {
                 it.equals("Rance01.chs", ignoreCase = true) ||
                     (it.startsWith("Rance01", ignoreCase = true) && it.endsWith(".ald", ignoreCase = true))
             } || (hasNonSys39Code && (
@@ -837,39 +948,48 @@ object GameCatalog {
                     sys4IniTitleLower.contains("quest for hikari")
                 ))
         ) {
-            return ID_RANCE01
+            return@withClassifyContext ID_RANCE01
         }
-        if (ainNames.any {
+        if ("rance02.ain" in ainLowerSet || "rance02_en.ain" in ainLowerSet || ainNames.any {
                 val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(it)
-                it.equals("Rance02.ain", ignoreCase = true) ||
-                    it.equals("Rance02_EN.ain", ignoreCase = true) ||
-                    it.equals("ランス０２.ain", ignoreCase = true) ||
+                it.equals("ランス０２.ain", ignoreCase = true) ||
                     it.equals("ランス02.ain", ignoreCase = true) ||
                     repaired.equals("ランス０２.ain", ignoreCase = true) ||
                     repaired.equals("ランス02.ain", ignoreCase = true)
             } || fileNames.any {
+                if (!it.endsWith(".ald", ignoreCase = true)) return@any false
                 val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(it)
-                it.endsWith(".ald", ignoreCase = true) &&
-                    (it.startsWith("ランス０２") || it.startsWith("ランス02") ||
-                        repaired.startsWith("ランス０２") || repaired.startsWith("ランス02"))
+                it.startsWith("ランス０２") || it.startsWith("ランス02") ||
+                    repaired.startsWith("ランス０２") || repaired.startsWith("ランス02")
             } || (hasNonSys39Code && (
                 sys4IniTitleLower.contains("rance 02") ||
                     sys4IniTitleLower.contains("rance02") ||
                     sys4IniTitleLower.contains("rebellious maidens")
                 ))
         ) {
-            return ID_RANCE02
+            return@withClassifyContext ID_RANCE02
         }
-        if (ainNames.any {
-                it.equals("Rance03.ain", ignoreCase = true) ||
-                    it.equals("Rance03_EN.ain", ignoreCase = true)
-            } || (hasNonSys39Code && (
+        if ("rance03.ain" in ainLowerSet || "rance03_en.ain" in ainLowerSet ||
+            (hasNonSys39Code && (
                 sys4IniTitleLower.contains("rance 03") ||
                     sys4IniTitleLower.contains("rance03")
                 ))
         ) {
-            return ID_RANCE03
+            return@withClassifyContext ID_RANCE03
         }
+        classifyGameRootFilesTail(fileNames, ainNames, ainLowerSet, hasNonSys39Code, sys4IniTitleLower, bgmFileNames, readSmallFile, getFileSize)
+    }
+
+    private fun classifyGameRootFilesTail(
+        fileNames: Collection<String>,
+        ainNames: List<String>,
+        ainLowerSet: Set<String>,
+        hasNonSys39Code: Boolean,
+        sys4IniTitleLower: String,
+        bgmFileNames: Collection<String>,
+        readSmallFile: ((String) -> ByteArray?)?,
+        getFileSize: ((String) -> Long?)?
+    ): String? {
         if (isRance04GameFiles(fileNames)) {
             return ID_RANCE04
         }
@@ -909,14 +1029,10 @@ object GameCatalog {
         if (isHarukaGameFiles(fileNames, readSmallFile)) {
             return ID_HARUKA
         }
-        if (ainNames.any {
-                val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(it)
-                it.equals("Rance09.ain", ignoreCase = true) ||
-                    it.equals("Rance9.ain", ignoreCase = true) ||
-                    it.equals("RanceIX.ain", ignoreCase = true) ||
-                    it.equals("Rance09_EN.ain", ignoreCase = true) ||
-                    it.equals("Rance9_EN.ain", ignoreCase = true) ||
-                    repaired.equals("Rance9.ain", ignoreCase = true)
+        if ("rance09.ain" in ainLowerSet || "rance9.ain" in ainLowerSet ||
+            "ranceix.ain" in ainLowerSet || "rance09_en.ain" in ainLowerSet ||
+            "rance9_en.ain" in ainLowerSet || ainNames.any {
+                ArchiveExtractor.repairSjisAsGbkMojibake(it).equals("Rance9.ain", ignoreCase = true)
             } || (hasNonSys39Code && (
                 sys4IniTitleLower.contains("rance 9") ||
                     sys4IniTitleLower.contains("rance 09") ||
@@ -926,16 +1042,12 @@ object GameCatalog {
         ) {
             return ID_RANCE09
         }
-        if (ainNames.any {
+        if ("rance08.ain" in ainLowerSet || "rance8.ain" in ainLowerSet ||
+            "ranceviii.ain" in ainLowerSet || "rance08_en.ain" in ainLowerSet ||
+            "rance8_en.ain" in ainLowerSet || "rancequest.ain" in ainLowerSet ||
+            "rancequestmagnum.ain" in ainLowerSet || ainNames.any {
                 val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(it)
-                it.equals("Rance08.ain", ignoreCase = true) ||
-                    it.equals("Rance8.ain", ignoreCase = true) ||
-                    it.equals("RanceVIII.ain", ignoreCase = true) ||
-                    it.equals("Rance08_EN.ain", ignoreCase = true) ||
-                    it.equals("Rance8_EN.ain", ignoreCase = true) ||
-                    it.equals("RanceQuest.ain", ignoreCase = true) ||
-                    it.equals("RanceQuestMagnum.ain", ignoreCase = true) ||
-                    it.contains("ランス・クエスト") ||
+                it.contains("ランス・クエスト") ||
                     it.contains("儔儞僗丒僋僄僗僩") ||
                     repaired.contains("ランス・クエスト")
             } || (hasNonSys39Code && (
@@ -950,21 +1062,19 @@ object GameCatalog {
         if (isSanbikiGameFiles(fileNames, readSmallFile)) {
             return ID_SANBIKI
         }
-        if (ainNames.any {
+        if ("sengokurance.ain" in ainLowerSet || "rance7.ain" in ainLowerSet ||
+            "daisengoku.ain" in ainLowerSet || ainNames.any {
                 val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(it)
-                it.equals("SengokuRance.ain", ignoreCase = true) ||
-                    it.equals("Rance7.ain", ignoreCase = true) ||
-                    it.equals("DaiSengoku.ain", ignoreCase = true) ||
-                    it.contains("愴崙儔儞僗") ||
+                it.contains("愴崙儔儞僗") ||
                     it.contains("戦国ランス") ||
                     it.contains("战国兰斯") ||
                     repaired.contains("戦国ランス")
             } || fileNames.any {
+                if (!it.endsWith("GA.ald", ignoreCase = true)) return@any false
                 val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(it)
-                it.endsWith("GA.ald", ignoreCase = true) &&
-                    (it.equals("DaiSengokuGA.ald", ignoreCase = true) ||
-                        it.contains("愴崙") || it.contains("戦国") || it.contains("战国") ||
-                        it.contains("sengoku", ignoreCase = true) || repaired.contains("戦国"))
+                it.equals("DaiSengokuGA.ald", ignoreCase = true) ||
+                    it.contains("愴崙") || it.contains("戦国") || it.contains("战国") ||
+                    it.contains("sengoku", ignoreCase = true) || repaired.contains("戦国")
             } || (hasNonSys39Code && sys4IniTitleLower.contains("sengoku rance"))
         ) {
             return ID_SENGOKU_RANCE
@@ -1401,15 +1511,18 @@ object GameCatalog {
         if (isDaiakujiGameFiles(fileNames, bgmFileNames, readSmallFile)) {
             return ID_DAIAKUJI
         }
-        if (ainNames.any { it.equals("AliceCN.ain", ignoreCase = true) }) {
+        if ("alicecn.ain" in ainLowerSet) {
             return ID_SENGOKU_RANCE
         }
         return null
     }
 
-    fun classifyGameRootDir(gameDir: File?): String? {
-        if (gameDir == null || !gameDir.isDirectory) return null
-        val children = gameDir.listFiles() ?: return null
+    fun classifyGameRootDir(gameDir: File?): String? =
+        classifyGameRootDir(gameDir, prelistedChildren = null)
+
+    internal fun classifyGameRootDir(gameDir: File?, prelistedChildren: Array<out File>?): String? {
+        if (gameDir == null || (prelistedChildren == null && !gameDir.isDirectory)) return null
+        val children = prelistedChildren ?: gameDir.listFiles() ?: return null
         val files = children.filter { it.isFile }
         val fileNames = files.map { it.name }
         val filesByLower = HashMap<String, File>(files.size * 2)
@@ -1420,39 +1533,43 @@ object GameCatalog {
             }
         }
         val smallFileCache = HashMap<String, ByteArray?>()
-        val bgmFileNames = if (isSystem3xGameFiles(fileNames)) {
-            children.firstOrNull { it.isDirectory && it.name.equals("bgm", true) }
-                ?.listFiles()
-                ?.filter { it.isFile }
-                ?.map { it.name }
-                .orEmpty()
-        } else {
-            emptyList()
-        }
-        return classifyGameRootFiles(
-            fileNames = fileNames,
-            bgmFileNames = bgmFileNames,
-            readSmallFile = { name ->
-                val key = name.lowercase(Locale.ROOT)
-                if (smallFileCache.containsKey(key)) {
-                    smallFileCache[key]
-                } else {
-                    val f = filesByLower[key]
-                    val bytes = when {
-                        f == null -> null
-                        key == "adisk.dat" || key == "bdisk.dat" ||
-                            key == "gdisk.dat" || key == "agame.dat" -> readFilePrefix(f, 256)
-                        f.length() <= 256L * 1024L -> runCatching { f.readBytes() }.getOrNull()
-                        else -> null
-                    }
-                    smallFileCache[key] = bytes
-                    bytes
-                }
-            },
-            getFileSize = { name ->
-                filesByLower[name.lowercase(Locale.ROOT)]?.length()
+        return withClassifyContext(fileNames) { ctx ->
+            val bgmFileNames = if (ctx.isSystem3x) {
+                children.firstOrNull { it.isDirectory && it.name.equals("bgm", true) }
+                    ?.listFiles()
+                    ?.filter { it.isFile }
+                    ?.map { it.name }
+                    .orEmpty()
+            } else {
+                emptyList()
             }
-        )
+            System40Ini.withParseCache {
+                classifyGameRootFiles(
+                    fileNames = fileNames,
+                    bgmFileNames = bgmFileNames,
+                    readSmallFile = { name ->
+                        val key = name.lowercase(Locale.ROOT)
+                        if (smallFileCache.containsKey(key)) {
+                            smallFileCache[key]
+                        } else {
+                            val f = filesByLower[key]
+                            val bytes = when {
+                                f == null -> null
+                                key == "adisk.dat" || key == "bdisk.dat" ||
+                                    key == "gdisk.dat" || key == "agame.dat" -> readFilePrefix(f, 256)
+                                f.length() <= 256L * 1024L -> runCatching { f.readBytes() }.getOrNull()
+                                else -> null
+                            }
+                            smallFileCache[key] = bytes
+                            bytes
+                        }
+                    },
+                    getFileSize = { name ->
+                        filesByLower[name.lowercase(Locale.ROOT)]?.length()
+                    }
+                )
+            }
+        }
     }
 
     @JvmOverloads
@@ -1504,6 +1621,7 @@ object GameCatalog {
     private const val RUNNING_GAME_FILE = ".running_game_root"
     private const val RUNNING_LAUNCH_TARGET_FILE = ".running_launch_target"
     private const val RUNNING_TEXT_ENCODING_FILE = ".running_text_encoding"
+    private const val RUNNING_GAME_FONT_FILE = ".running_game_font"
     private val RANCE01_CN_ALIAS_REGEX = Regex("(?<![0-9０-９])兰斯0?1(?![0-9０-９])")
     private val RANCE02_CN_ALIAS_REGEX = Regex("(?<![0-9０-９])兰斯0?2(?![0-9０-９])")
     private val RANCE03_CN_ALIAS_REGEX = Regex("(?<![0-9０-９])兰斯0?3(?![0-9０-９])")
@@ -1552,6 +1670,61 @@ object GameCatalog {
         Regex("^ts?umamigui3(?:cg|flat|pact|sound|voice)\\.afa$", RegexOption.IGNORE_CASE)
     private val TSUMASHIBORI_SAVE_SLOT_REGEX =
         Regex("^(?:妻しぼり|嵢偟傏傝|ts?umash?ibori)(?:sys|\\d+)\\.asd$", RegexOption.IGNORE_CASE)
+
+    private val RANCE04_POINT_12_REGEX =
+        Regex("(?:rance|兰斯|ランス)\\s*0?(?:4|iv)\\s*[.・]\\s*[12]", RegexOption.IGNORE_CASE)
+    private val RANCE04_ALIAS_REGEX =
+        Regex("(?<![a-z0-9])(?:rance|兰斯|ランス)\\s*(?:0?4(?![0-9.]|\\s*[.・]\\s*[0-9])|iv(?![a-z0-9.]|\\s*[.・]\\s*[0-9]))", RegexOption.IGNORE_CASE)
+    private val RANCE41_ALIAS_REGEX =
+        Regex("(?<![a-z0-9])(?:rance|兰斯|ランス)\\s*(?:0?4|iv)\\s*[.・]?\\s*1(?![0-9])", RegexOption.IGNORE_CASE)
+    private val RANCE42_ALIAS_REGEX =
+        Regex("(?<![a-z0-9])(?:rance|兰斯|ランス)\\s*(?:0?4|iv)\\s*[.・]?\\s*2(?![0-9])", RegexOption.IGNORE_CASE)
+    private val RANCE5D_ALIAS_REGEX =
+        Regex("(?<![a-z0-9])(?:rance|兰斯|ランス)\\s*5d(?![a-z0-9])")
+    private val RANCE06_R6_CN_ALIAS_REGEX =
+        Regex("(?:^|[^a-z0-9])r6汉硬(?:[0-9.]|$)")
+    private val TSUMAMIGUI_SEQUEL_REGEX =
+        Regex("(?:ts?umamigui|妻みぐい|妻中蜜)[\\s._-]*(?:[23２３]|ii|iii)", RegexOption.IGNORE_CASE)
+    private val TSUMAMIGUI1_ALIAS_REGEX =
+        Regex("(?<![a-z0-9])ts?uma[\\s._-]*migui(?![\\s._-]*[0-9]|ii)", RegexOption.IGNORE_CASE)
+    private val TSUMAMIGUI2_ALIAS_REGEX =
+        Regex("(?:ts?uma[\\s._-]*migui|妻みぐい|妻中蜜)[\\s._-]*(?:2|ii)(?![0-9a-z])", RegexOption.IGNORE_CASE)
+    private val EX_WORD_REGEX =
+        Regex("(?<![a-z0-9])ex(?![a-z0-9])")
+    private val TOUSHIN2_EN_ALIAS_REGEX =
+        Regex("(?<![a-z0-9])(?:toushin|toshin)[\\s._-]*(?:toshi[\\s._-]*)?(?:2|ii)(?![0-9a-z])", RegexOption.IGNORE_CASE)
+    private val TOUSHIN2_CJK_ALIAS_REGEX =
+        Regex("(?:闘神都市|斗神都市|鬥神都市)[\\s._-]*(?:2|ii)(?![0-9a-z])", RegexOption.IGNORE_CASE)
+    private val TOUSHIN_SEQUEL_REGEX =
+        Regex("(?:toushin|toshin|闘神都市|斗神都市|鬥神都市)[\\s._-]*(?:[23]|ii|iii)", RegexOption.IGNORE_CASE)
+    private val AYUMI_WORD_REGEX =
+        Regex("(?<![a-z0-9])ayumi(?![a-z0-9])")
+    private val DALK_WORD_REGEX =
+        Regex("(?<![a-z0-9])dalk(?![a-z0-9])")
+    private val MANANA_EN_VOL_REGEXES = Array(6) { v ->
+        Regex("(?<![a-z0-9])manana[\\s._-]*(?:vol\\.?[\\s._-]*)?$v(?![0-9])")
+    }
+    private val MANANA_CJK_VOL_REGEXES = Array(6) { v ->
+        Regex("(?:まなな|玛娜娜|瑪娜娜)[\\s._-]*(?:vol\\.?[\\s._-]*)?$v(?![0-9])")
+    }
+    private val GIRLS_WORD_REGEX =
+        Regex("(?<![a-z0-9])girls(?![a-z0-9])")
+    private val DEBUT_WORD_REGEX =
+        Regex("(?<![a-z0-9])debut(?![a-z0-9])")
+    private val MEGANE_WORD_REGEX =
+        Regex("(?<![a-z0-9])megane(?![a-z0-9])")
+    private val RANCE1_ROMAN_ALIAS_REGEX =
+        Regex("(?<![a-z0-9])(?:rance|兰斯|蘭斯|ランス)\\s*i(?![a-z0-9])")
+    private val RANCE2_ROMAN_ALIAS_REGEX =
+        Regex("(?<![a-z0-9])(?:rance|兰斯|蘭斯|ランス)\\s*ii(?![a-z0-9])")
+    private val RANCE3_ROMAN_ALIAS_REGEX =
+        Regex("(?<![a-z0-9])(?:rance|兰斯|蘭斯|ランス)\\s*iii(?![a-z0-9])")
+    private val FUKEI_WORD_REGEX =
+        Regex("(?<![a-z0-9])fukei(?![a-z0-9])")
+    private val BUNKASAI_WORD_REGEX =
+        Regex("(?<![a-z0-9])bunkasai(?![a-z0-9])")
+    private val NINGYO_WORD_REGEX =
+        Regex("(?<![a-z0-9])ningyo(?![a-z0-9])")
 
     fun isEscalayerRebootAlias(lowerText: String): Boolean {
         return lowerText.contains("escalayerreboot") ||
@@ -1780,9 +1953,9 @@ object GameCatalog {
         dir?.isDirectory == true && isRance04GameFiles(dir.listFiles()?.filter { it.isFile }?.map { it.name }.orEmpty())
 
     fun isRance04Alias(raw: String): Boolean {
-        val normalized = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFKC).lowercase()
-        if (Regex("(?:rance|兰斯|ランス)\\s*0?(?:4|iv)\\s*[.・]\\s*[12]", RegexOption.IGNORE_CASE).containsMatchIn(normalized)) return false
-        return Regex("(?<![a-z0-9])(?:rance|兰斯|ランス)\\s*(?:0?4(?![0-9.]|\\s*[.・]\\s*[0-9])|iv(?![a-z0-9.]|\\s*[.・]\\s*[0-9]))", RegexOption.IGNORE_CASE).containsMatchIn(normalized) ||
+        val normalized = nfkcLowerDirect(raw)
+        if (RANCE04_POINT_12_REGEX.containsMatchIn(normalized)) return false
+        return RANCE04_ALIAS_REGEX.containsMatchIn(normalized) ||
             normalized.contains("教团的遗产") || normalized.contains("教団の遺産")
     }
 
@@ -1853,8 +2026,8 @@ object GameCatalog {
 
     fun isRance41Alias(raw: String): Boolean {
         if (raw.isBlank()) return false
-        val normalized = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFKC).lowercase()
-        return Regex("(?<![a-z0-9])(?:rance|兰斯|ランス)\\s*(?:0?4|iv)\\s*[.・]?\\s*1(?![0-9])", RegexOption.IGNORE_CASE).containsMatchIn(normalized) ||
+        val normalized = nfkcLowerDirect(raw)
+        return RANCE41_ALIAS_REGEX.containsMatchIn(normalized) ||
             normalized.contains("拯救制药厂") ||
             normalized.contains("お薬工場")
     }
@@ -1902,8 +2075,8 @@ object GameCatalog {
 
     fun isRance42Alias(raw: String): Boolean {
         if (raw.isBlank()) return false
-        val normalized = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFKC).lowercase()
-        return Regex("(?<![a-z0-9])(?:rance|兰斯|ランス)\\s*(?:0?4|iv)\\s*[.・]?\\s*2(?![0-9])", RegexOption.IGNORE_CASE).containsMatchIn(normalized) ||
+        val normalized = nfkcLowerDirect(raw)
+        return RANCE42_ALIAS_REGEX.containsMatchIn(normalized) ||
             normalized.contains("天使组") ||
             normalized.contains("天使組") ||
             normalized.contains("エンジェル組") ||
@@ -1918,8 +2091,8 @@ object GameCatalog {
         dir?.isDirectory == true && isRance5dGameFiles(dir.listFiles()?.filter { it.isFile }?.map { it.name }.orEmpty())
 
     fun isRance5dAlias(raw: String): Boolean {
-        val normalized = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFKC).lowercase()
-        return Regex("(?<![a-z0-9])(?:rance|兰斯|ランス)\\s*5d(?![a-z0-9])").containsMatchIn(normalized)
+        val normalized = nfkcLowerDirect(raw)
+        return RANCE5D_ALIAS_REGEX.containsMatchIn(normalized)
     }
 
     fun isRance06GameFiles(fileNames: Collection<String>): Boolean {
@@ -1968,7 +2141,7 @@ object GameCatalog {
         return RANCE06_EN_ALIAS_REGEX.containsMatchIn(lower) ||
             RANCE06_CN_ALIAS_REGEX.containsMatchIn(lower) ||
             RANCE06_JP_ALIAS_REGEX.containsMatchIn(lower) ||
-            Regex("(?:^|[^a-z0-9])r6汉硬(?:[0-9.]|$)").containsMatchIn(lower) ||
+            RANCE06_R6_CN_ALIAS_REGEX.containsMatchIn(lower) ||
             lower.contains("ゼス崩壊") ||
             lower.contains("赛斯崩坏") ||
             lower.contains("賽斯崩壞") ||
@@ -2275,10 +2448,10 @@ object GameCatalog {
         ) return false
         val lower = ArchiveExtractor.repairSjisAsGbkMojibake(raw).lowercase()
         val rawLower = raw.lowercase()
-        if (Regex("(?:ts?umamigui|妻みぐい|妻中蜜)[\\s._-]*(?:[23２３]|ii|iii)", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+        if (TSUMAMIGUI_SEQUEL_REGEX.containsMatchIn(lower)) {
             return false
         }
-        return Regex("(?<![a-z0-9])ts?uma[\\s._-]*migui(?![\\s._-]*[0-9]|ii)", RegexOption.IGNORE_CASE).containsMatchIn(lower) ||
+        return TSUMAMIGUI1_ALIAS_REGEX.containsMatchIn(lower) ||
             lower.contains("妻みぐい") || lower.contains("妻中蜜") || rawLower.contains("嵢傒偖偄")
     }
 
@@ -2710,7 +2883,7 @@ object GameCatalog {
         if (raw.isBlank()) return false
         val lower = ArchiveExtractor.repairSjisAsGbkMojibake(raw).lowercase()
         val rawLower = raw.lowercase()
-        val normalized = java.text.Normalizer.normalize(lower, java.text.Normalizer.Form.NFKC)
+        val normalized = nfkcLowerDirect(lower)
         return normalized.contains("rance6after") ||
             normalized.contains("rance6_after") ||
             normalized.contains("rance6 after") ||
@@ -2777,7 +2950,7 @@ object GameCatalog {
 
     fun isYakata2Alias(raw: String): Boolean {
         if (raw.isBlank()) return false
-        val normalized = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(raw)
         return normalized.contains("yakata2") ||
             normalized.contains("yakata 2") ||
             normalized.contains("yakata_2") ||
@@ -2832,7 +3005,7 @@ object GameCatalog {
 
     fun isSdpsMariaAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
-        val normalized = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(raw)
         return normalized.contains("sdpsmaria") ||
             normalized.contains("sdps_maria") ||
             normalized.contains("sdps maria") ||
@@ -2894,7 +3067,7 @@ object GameCatalog {
     fun isToushin3Alias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         val rawLower = raw.lowercase()
         return normalized.contains("toushin3") ||
             normalized.contains("toushin 3") ||
@@ -2952,7 +3125,7 @@ object GameCatalog {
     fun isOyakorankanAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         val rawLower = raw.lowercase()
         return normalized.contains("oyakorankan") ||
             normalized.contains("oyako rankan") ||
@@ -3002,7 +3175,7 @@ object GameCatalog {
     fun isYorugakuruAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         val rawLower = raw.lowercase()
         return normalized.contains("yorugakuru") ||
             normalized.contains("yoru ga kuru") ||
@@ -3050,7 +3223,7 @@ object GameCatalog {
     fun isRance1DigestAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         return normalized.contains("rance1digest") ||
             normalized.contains("rance1_digest") ||
             normalized.contains("rance 1 digest") ||
@@ -3099,7 +3272,7 @@ object GameCatalog {
     fun isMamanAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         val rawLower = raw.lowercase()
         return normalized == "maman" ||
             normalized.startsWith("maman-") ||
@@ -3200,7 +3373,7 @@ object GameCatalog {
     fun isHaharanmanAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         val rawLower = raw.lowercase()
         return normalized == "haharanman" ||
             normalized.startsWith("haharanman-") ||
@@ -3244,11 +3417,9 @@ object GameCatalog {
 
     fun isTsumamigui2Alias(raw: String): Boolean {
         if (raw.isBlank()) return false
-        val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLower(raw)
         val rawLower = raw.lowercase()
-        return Regex("(?:ts?uma[\\s._-]*migui|妻みぐい|妻中蜜)[\\s._-]*(?:2|ii)(?![0-9a-z])", RegexOption.IGNORE_CASE)
-            .containsMatchIn(normalized) ||
+        return TSUMAMIGUI2_ALIAS_REGEX.containsMatchIn(normalized) ||
             rawLower.contains("嵢傒偖偄俀") ||
             rawLower.contains("嵢傒偖偄2")
     }
@@ -3261,7 +3432,7 @@ object GameCatalog {
         if (!isSystem3xGameFiles(fileNames)) return false
         if (fileNames.any {
                 val r = ArchiveExtractor.repairSjisAsGbkMojibake(it)
-                val n = java.text.Normalizer.normalize(r, java.text.Normalizer.Form.NFKC)
+                val n = nfkcLowerDirect(r)
                 n.equals("妻みぐい2SA.ald", true) || n.equals("妻みぐい2GA.ald", true) ||
                     it.equals("妻みぐい２SA.ald", true) || it.equals("妻みぐい２GA.ald", true) ||
                     it.equals("嵢傒偖偄俀SA.ald", true) || it.equals("嵢傒偖偄俀GA.ald", true) ||
@@ -3284,7 +3455,7 @@ object GameCatalog {
     fun isTsumamigui3JunAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         if (normalized.contains("ntr") || normalized.contains("netorare") ||
             normalized.contains("寝取") || normalized.contains("寢取")
         ) return false
@@ -3334,7 +3505,7 @@ object GameCatalog {
     fun isTsumamigui3NtrAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         if (normalized.contains("junai") || normalized.contains("纯爱") || normalized.contains("純愛")) return false
         val hasT3 = normalized.contains("tsuma3so") ||
             normalized.contains("tsumamigui3") ||
@@ -3423,7 +3594,7 @@ object GameCatalog {
     fun isDiaboliqueAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         return normalized.contains("diabolique") ||
             normalized.contains("diabo_sa") ||
             normalized.contains("デアボリカ") ||
@@ -3459,7 +3630,7 @@ object GameCatalog {
     fun isGakuenKingExAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         val hasGakuenKing = normalized.contains("gakuenking") ||
             normalized.contains("gakuen_king") ||
             normalized.contains("gakuen king") ||
@@ -3478,7 +3649,7 @@ object GameCatalog {
                 normalized.contains("番外") ||
                 normalized.contains("curry") ||
                 normalized.contains("カレー") ||
-                Regex("(?<![a-z0-9])ex(?![a-z0-9])").containsMatchIn(normalized)))
+                EX_WORD_REGEX.containsMatchIn(normalized)))
     }
 
     @JvmOverloads
@@ -3511,7 +3682,7 @@ object GameCatalog {
     fun isGakuenKingAlias(raw: String): Boolean {
         if (raw.isBlank() || isGakuenKingExAlias(raw)) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         return normalized.contains("gakuenking") ||
             normalized.contains("gakuen_king") ||
             normalized.contains("gakuen-king") ||
@@ -3564,7 +3735,7 @@ object GameCatalog {
     fun isOudouYuushaAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         return normalized.contains("oudouyuusha") ||
             normalized.contains("oudou_yuusha") ||
             normalized.contains("oudou-yuusha") ||
@@ -3602,13 +3773,10 @@ object GameCatalog {
 
     fun isToushin2Alias(raw: String): Boolean {
         if (raw.isBlank() || isToushin3Alias(raw) || isToushin2SpAlias(raw)) return false
-        val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLower(raw)
         val rawLower = raw.lowercase()
-        return Regex("(?<![a-z0-9])(?:toushin|toshin)[\\s._-]*(?:toshi[\\s._-]*)?(?:2|ii)(?![0-9a-z])", RegexOption.IGNORE_CASE)
-            .containsMatchIn(normalized) ||
-            Regex("(?:闘神都市|斗神都市|鬥神都市)[\\s._-]*(?:2|ii)(?![0-9a-z])", RegexOption.IGNORE_CASE)
-                .containsMatchIn(normalized) ||
+        return TOUSHIN2_EN_ALIAS_REGEX.containsMatchIn(normalized) ||
+            TOUSHIN2_CJK_ALIAS_REGEX.containsMatchIn(normalized) ||
             normalized == "tt2" ||
             normalized.contains("tt2sa") ||
             rawLower.contains("摤恄搒巗2") ||
@@ -3624,7 +3792,7 @@ object GameCatalog {
         if (!isSystem3xGameFiles(fileNames)) return false
         if (fileNames.any {
                 val r = ArchiveExtractor.repairSjisAsGbkMojibake(it)
-                val n = java.text.Normalizer.normalize(r, java.text.Normalizer.Form.NFKC)
+                val n = nfkcLowerDirect(r)
                 it.equals("tt2SA.ALD", true) ||
                     it.equals("tt2GA.ald", true) ||
                     it.equals("tt2DA.ALD", true) ||
@@ -3648,12 +3816,9 @@ object GameCatalog {
 
     fun isToushin1Alias(raw: String): Boolean {
         if (raw.isBlank() || isToushin3Alias(raw) || isToushin2SpAlias(raw) || isToushin2Alias(raw)) return false
-        val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLower(raw)
         val rawLower = raw.lowercase()
-        if (Regex("(?:toushin|toshin|闘神都市|斗神都市|鬥神都市)[\\s._-]*(?:[23]|ii|iii)", RegexOption.IGNORE_CASE)
-                .containsMatchIn(normalized)
-        ) {
+        if (TOUSHIN_SEQUEL_REGEX.containsMatchIn(normalized)) {
             return false
         }
         return normalized.contains("toushin1") ||
@@ -3700,7 +3865,7 @@ object GameCatalog {
     fun isDarcrowsAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         return normalized.contains("darcrows") ||
             normalized.contains("ダークロウズ") ||
             normalized.contains("暗鸦") ||
@@ -3737,7 +3902,7 @@ object GameCatalog {
     fun isIkusaMikoAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         return normalized.contains("ikusamiko") ||
             normalized.contains("ikusa_miko") ||
             normalized.contains("ikusa-miko") ||
@@ -3777,7 +3942,7 @@ object GameCatalog {
     fun isOnlyYouAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
-        val normalized = java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        val normalized = nfkcLowerDirect(repaired)
         if (normalized.contains("recross") || normalized.contains("re-cross") ||
             normalized.contains("re cross") || normalized.contains("re・cross") ||
             normalized.contains("リクルス") || normalized.contains("リ・クルス")
@@ -3829,8 +3994,29 @@ object GameCatalog {
         }
     }
 
-    private fun nfkcLower(raw: String): String =
-        java.text.Normalizer.normalize(ArchiveExtractor.repairSjisAsGbkMojibake(raw), java.text.Normalizer.Form.NFKC).lowercase()
+    private fun nfkcLower(raw: String): String {
+        if (raw.isEmpty()) return ""
+        val classifyCtx = classifyFileNamesContext.get()
+        if (classifyCtx != null) {
+            classifyCtx.nfkcCache?.get(raw)?.let { return it }
+        }
+        val cache = threadNormCache.get()!!
+        if (raw == cache.lastRepairedNfkcIn) return cache.lastRepairedNfkcOut
+        val out = if (isPureAscii(raw)) {
+            raw.lowercase()
+        } else {
+            val repaired = ArchiveExtractor.repairSjisAsGbkMojibake(raw)
+            if (isPureAscii(repaired)) repaired.lowercase()
+            else java.text.Normalizer.normalize(repaired, java.text.Normalizer.Form.NFKC).lowercase()
+        }
+        cache.lastRepairedNfkcIn = raw
+        cache.lastRepairedNfkcOut = out
+        if (classifyCtx != null && !isPureAscii(raw)) {
+            val map = classifyCtx.nfkcCache ?: HashMap<String, String>(16).also { classifyCtx.nfkcCache = it }
+            map[raw] = out
+        }
+        return out
+    }
 
     fun isSanbikiAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
@@ -3967,7 +4153,7 @@ object GameCatalog {
         if (raw.isBlank()) return false
         val n = nfkcLower(raw)
         return n.contains("ayumichan") || n.contains("ayumi_chan") || n.contains("ayumi-chan") ||
-            n.contains("ayumi_cd") || Regex("(?<![a-z0-9])ayumi(?![a-z0-9])").containsMatchIn(n) ||
+            n.contains("ayumi_cd") || AYUMI_WORD_REGEX.containsMatchIn(n) ||
             n.contains("あゆみちゃん") || n.contains("步美物语") || n.contains("步美物語")
     }
 
@@ -4918,7 +5104,7 @@ object GameCatalog {
         if (raw.isBlank()) return false
         val n = nfkcLower(raw)
         if (n.contains("gaiden") || n.contains("外伝") || n.contains("外传") || n.contains("外傳") || n.contains("dalkdemo")) return false
-        return Regex("(?<![a-z0-9])dalk(?![a-z0-9])").containsMatchIn(n) || n.contains("dalk_sa")
+        return DALK_WORD_REGEX.containsMatchIn(n) || n.contains("dalk_sa")
     }
 
     @JvmOverloads
@@ -5404,6 +5590,10 @@ object GameCatalog {
     private fun isMananaVolAlias(raw: String, vol: Int): Boolean {
         if (raw.isBlank()) return false
         val n = nfkcLower(raw)
+        if (vol in 1..5) {
+            return MANANA_EN_VOL_REGEXES[vol].containsMatchIn(n) ||
+                MANANA_CJK_VOL_REGEXES[vol].containsMatchIn(n)
+        }
         val v = vol.toString()
         return Regex("(?<![a-z0-9])manana[\\s._-]*(?:vol\\.?[\\s._-]*)?$v(?![0-9])").containsMatchIn(n) ||
             Regex("(?:まなな|玛娜娜|瑪娜娜)[\\s._-]*(?:vol\\.?[\\s._-]*)?$v(?![0-9])").containsMatchIn(n)
@@ -5777,7 +5967,7 @@ object GameCatalog {
     fun isGirlsAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val n = nfkcLower(raw).trim()
-        return Regex("(?<![a-z0-9])girls(?![a-z0-9])").containsMatchIn(n) ||
+        return GIRLS_WORD_REGEX.containsMatchIn(n) ||
             n.contains("girls.ain") || n.contains("girlsga.ald")
     }
 
@@ -5802,7 +5992,7 @@ object GameCatalog {
     fun isDebutAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val n = nfkcLower(raw).trim()
-        return Regex("(?<![a-z0-9])debut(?![a-z0-9])").containsMatchIn(n) ||
+        return DEBUT_WORD_REGEX.containsMatchIn(n) ||
             n.contains("debut.ain") || n.contains("debutga.ald")
     }
 
@@ -5884,7 +6074,7 @@ object GameCatalog {
     fun isMeganeAlias(raw: String): Boolean {
         if (raw.isBlank()) return false
         val n = nfkcLower(raw)
-        return n.contains("megane no mei") || Regex("(?<![a-z0-9])megane(?![a-z0-9])").containsMatchIn(n) ||
+        return n.contains("megane no mei") || MEGANE_WORD_REGEX.containsMatchIn(n) ||
             n.contains("眼鏡のメイ") || n.contains("眼镜梅与暑假") || n.contains("眼鏡梅與暑假")
     }
 
@@ -6105,7 +6295,7 @@ object GameCatalog {
             n.contains("rancesa.ald") || n.contains("rancega.ald") ||
             n.contains("兰斯1原版") || n.contains("兰斯1 原版") ||
             n.contains("兰斯1(原版)") || n.contains("兰斯1（原版）") ||
-            Regex("(?<![a-z0-9])(?:rance|兰斯|蘭斯|ランス)\\s*i(?![a-z0-9])").containsMatchIn(n) ||
+            RANCE1_ROMAN_ALIAS_REGEX.containsMatchIn(n) ||
             ((n.contains("光を求めて") || n.contains("光をもとめて") || n.contains("寻找小光") || n.contains("hikari o motomete")) &&
                 (n.contains("原版") || n.contains("classic") || n.contains("怀旧")))
     }
@@ -6140,7 +6330,7 @@ object GameCatalog {
             n.contains("rance2sa.ald") || n.contains("rance2ga.ald") ||
             n.contains("兰斯2原版") || n.contains("兰斯2 原版") ||
             n.contains("兰斯2(原版)") || n.contains("兰斯2（原版）") ||
-            Regex("(?<![a-z0-9])(?:rance|兰斯|蘭斯|ランス)\\s*ii(?![a-z0-9])").containsMatchIn(n) ||
+            RANCE2_ROMAN_ALIAS_REGEX.containsMatchIn(n) ||
             ((n.contains("反逆の少女") || n.contains("反叛的少女") || n.contains("hangyaku no shoujo")) &&
                 (n.contains("原版") || n.contains("classic") || n.contains("怀旧")))
     }
@@ -6176,7 +6366,7 @@ object GameCatalog {
             n.contains("rance3sa.ald") || n.contains("rance3ga.ald") ||
             n.contains("兰斯3原版") || n.contains("兰斯3 原版") ||
             n.contains("兰斯3(原版)") || n.contains("兰斯3（原版）") ||
-            Regex("(?<![a-z0-9])(?:rance|兰斯|蘭斯|ランス)\\s*iii(?![a-z0-9])").containsMatchIn(n) ||
+            RANCE3_ROMAN_ALIAS_REGEX.containsMatchIn(n) ||
             ((n.contains("リーザス") || n.contains("利萨斯") || n.contains("leazas kanraku")) &&
                 (n.contains("原版") || n.contains("classic") || n.contains("怀旧")))
     }
@@ -6598,7 +6788,7 @@ object GameCatalog {
         if (raw.isBlank()) return false
         val n = nfkcLower(raw)
         return n.contains("fukei-san") || n.contains("fukeisan") || n.contains("fukei_san") ||
-            n == "fukei" || Regex("(?<![a-z0-9])fukei(?![a-z0-9])").containsMatchIn(n) ||
+            n == "fukei" || FUKEI_WORD_REGEX.containsMatchIn(n) ||
             n.contains("婦警さん") || n.contains("妇警小姐") || n.contains("婦警小姐") ||
             n.contains("女警小姐") || n.contains("女警vx") || n.contains("policewoman vx")
     }
@@ -6630,7 +6820,7 @@ object GameCatalog {
         val n = nfkcLower(raw)
         return n.contains("abunai bunkasai") || n.contains("abunaibunkasai") || n.contains("abunai_bunkasai") ||
             n.contains("bunkasai zenya") || n.contains("bunkasaizenya") || n.contains("bunkasai_zenya") ||
-            n == "bunkasai" || Regex("(?<![a-z0-9])bunkasai(?![a-z0-9])").containsMatchIn(n) ||
+            n == "bunkasai" || BUNKASAI_WORD_REGEX.containsMatchIn(n) ||
             n.contains("あぶない文化祭") || n.contains("あぶないぶんかさい") || n.contains("文化祭前夜") ||
             n.contains("危险的文化祭") || n.contains("危險的文化祭") || n.contains("危险文化祭") || n.contains("危險文化祭")
     }
@@ -6662,7 +6852,7 @@ object GameCatalog {
         val n = nfkcLower(raw)
         return n.contains("ningyotsutako") || n.contains("ningyo_tsutako") || n.contains("ningyo-tsutako") ||
             n.contains("ningyo_pc98") || n.contains("tsutako") || n.contains("tutako") ||
-            n == "ningyo" || Regex("(?<![a-z0-9])ningyo(?![a-z0-9])").containsMatchIn(n) ||
+            n == "ningyo" || NINGYO_WORD_REGEX.containsMatchIn(n) ||
             n.contains("人魚") && (n.contains("蘿子") || n.contains("萝子")) ||
             n.contains("人鱼") && (n.contains("萝子") || n.contains("蘿子"))
     }
@@ -7096,16 +7286,20 @@ object GameCatalog {
         return if (cut != null) rawName.substring(0, cut) else rawName
     }
 
-    private fun classifyByGameDirOnly(gameDir: File?, dirName: String): String? {
-        if (gameDir != null && gameDir.isDirectory) {
-            val files = gameDir.listFiles()
+    private fun classifyByGameDirOnly(
+        gameDir: File?,
+        dirName: String,
+        prelistedChildren: Array<out File>? = null
+    ): String? {
+        if (gameDir != null && (prelistedChildren != null || gameDir.isDirectory)) {
+            val files = prelistedChildren ?: gameDir.listFiles()
             if (files != null) {
-                classifyGameRootDir(gameDir)?.let { return it }
+                classifyGameRootDir(gameDir, files)?.let { return it }
                 val fileNames = files.filter { it.isFile }.map { it.name }
                 if (fileNames.any { isSystem4CodeFile(it, fileNames) { n -> readSmallRootFile(gameDir, n) } }) {
                     return "$PREFIX_CUSTOM$dirName"
                 }
-                if (isSystem3xGameDir(gameDir)) {
+                if (isSystem3xGameFiles(fileNames)) {
                     return "$PREFIX_CUSTOM$dirName"
                 }
             }
@@ -7113,18 +7307,29 @@ object GameCatalog {
         return null
     }
 
-    fun classifyItem(item: Item): String {
+    private fun disambiguateCustomId(item: Item, rawId: String): String {
+        if (!item.isLinked || !rawId.startsWith(PREFIX_CUSTOM)) return rawId
+        return "$PREFIX_CUSTOM${LinkedGameStorage.linkedCustomIdSuffix(item.path)}"
+    }
+
+    fun classifyItem(item: Item): String = classifyItem(item, prelistedChildren = null)
+
+    internal fun classifyItem(item: Item, prelistedChildren: Array<out File>?): String {
         item.cachedClassifiedId?.let { return it }
-        val gameDirResult = classifyByGameDirOnly(item.path, item.path.name)
+        val gameDirResult = classifyByGameDirOnly(item.path, item.path.name, prelistedChildren)
         if (gameDirResult != null) {
-            item.cachedClassifiedId = gameDirResult
-            return gameDirResult
+            val finalId = disambiguateCustomId(item, gameDirResult)
+            item.cachedClassifiedId = finalId
+            return finalId
         }
-        val resolved = classifyDirectory(
-            gameDir = item.path,
-            dirName = item.path.name,
-            saveDir = item.savedir,
-            displayName = item.name
+        val resolved = disambiguateCustomId(
+            item,
+            classifyDirectory(
+                gameDir = item.path,
+                dirName = item.path.name,
+                saveDir = item.savedir,
+                displayName = item.name
+            )
         )
         // Only cache classifications that do not depend on saveDir markers, since
         // first-launch saves in item.savedir can refine ambiguous installations.
@@ -7194,6 +7399,11 @@ object GameCatalog {
             displayName = displayName
         )
         if (classified == scopedGameId) return true
+        if (scopedGameId.startsWith(PREFIX_CUSTOM) && classified.startsWith(PREFIX_CUSTOM) && gameDir != null) {
+            if (scopedGameId == "$PREFIX_CUSTOM${LinkedGameStorage.linkedCustomIdSuffix(gameDir)}") {
+                return true
+            }
+        }
         return (scopedGameId == ID_OKUSAMAJUN || scopedGameId == ID_OKUSAMANTR) &&
             isAmbiguousOkusamaSaveDir(gameDir, dirName, saveDir, displayName)
     }
@@ -11314,15 +11524,19 @@ object GameCatalog {
                 isRance10 = false
             )
             else -> {
-                val customDir = gameId.removePrefix(PREFIX_CUSTOM).ifBlank { "Game" }
+                val customKey = gameId.removePrefix(PREFIX_CUSTOM).ifBlank { "Game" }
+                val targetCustomId = "$PREFIX_CUSTOM$customKey"
                 val matched = gameList?.let { list ->
-                    (0 until list.size).map { list[it] }.firstOrNull { it.path.name == customDir }
+                    (0 until list.size).map { list[it] }.firstOrNull {
+                        classifyItem(it) == targetCustomId || it.path.name == customKey
+                    }
                 }
-                val title = matched?.let { cleanItemTitle(it.name) } ?: customDir
+                val title = matched?.let { cleanItemTitle(it.name) } ?: customKey
+                val defaultDir = matched?.savedir?.name ?: matched?.path?.name ?: customKey
                 GameDescriptor(
-                    id = "$PREFIX_CUSTOM$customDir",
+                    id = targetCustomId,
                     title = title,
-                    defaultDirName = customDir,
+                    defaultDirName = defaultDir,
                     expectedAinName = null,
                     iconRes = R.drawable.ic_launcher,
                     accentColor = 0xFF3F51B5.toInt(),
@@ -11624,13 +11838,19 @@ object GameCatalog {
     @JvmStatic
     @JvmOverloads
     fun resolveEngine(descriptor: GameDescriptor, primaryItem: Item? = null): GameEngine {
+        primaryItem?.cachedEngine?.let { return it }
         val dir = primaryItem?.path
         if (dir != null && dir.isDirectory) {
-            return when {
-                isLegacySystem3GameDir(dir) -> GameEngine.SYSTEM13
-                isSystem3xGameDir(dir) -> GameEngine.SYSTEM35
-                else -> GameEngine.SYSTEM4
+            val fileNames = dir.listFiles()?.mapNotNull { if (it.isFile) it.name else null }.orEmpty()
+            val resolved = withClassifyContext(fileNames) { ctx ->
+                when {
+                    ctx.isLegacySystem3 -> GameEngine.SYSTEM13
+                    ctx.isSystem3x -> GameEngine.SYSTEM35
+                    else -> GameEngine.SYSTEM4
+                }
             }
+            primaryItem.cachedEngine = resolved
+            return resolved
         }
         return catalogEngine(descriptor.id)
     }
@@ -11703,6 +11923,14 @@ object GameCatalog {
         }
     }
 
+    fun writeRunningGameFont(context: Context, fontPath: String?) {
+        try {
+            File(context.filesDir, RUNNING_GAME_FONT_FILE)
+                .writeText(GameFontSettings.runningMarkerValue(fontPath), Charsets.UTF_8)
+        } catch (_: Throwable) {
+        }
+    }
+
     fun clearRunningGameRoot(context: Context) {
         try {
             File(context.filesDir, RUNNING_GAME_FILE).delete()
@@ -11716,6 +11944,42 @@ object GameCatalog {
             File(context.filesDir, RUNNING_TEXT_ENCODING_FILE).delete()
         } catch (_: Throwable) {
         }
+        try {
+            File(context.filesDir, RUNNING_GAME_FONT_FILE).delete()
+        } catch (_: Throwable) {
+        }
+    }
+
+    data class RunningGameState(
+        val running: Boolean,
+        val root: String?,
+        val launchTarget: String?,
+        val textEncoding: String?,
+        val font: String?
+    )
+
+    private fun readRunningMarkerFile(context: Context, fileName: String): String? {
+        return try {
+            val f = File(context.filesDir, fileName)
+            if (f.isFile) f.readText(Charsets.UTF_8).trim().takeIf { it.isNotEmpty() } else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Reads the :game process status and all running-game marker files with a single ActivityManager IPC. */
+    fun getRunningGameState(context: Context): RunningGameState {
+        if (!isGameProcessRunning(context)) {
+            clearRunningGameRoot(context)
+            return RunningGameState(running = false, root = null, launchTarget = null, textEncoding = null, font = null)
+        }
+        return RunningGameState(
+            running = true,
+            root = readRunningMarkerFile(context, RUNNING_GAME_FILE),
+            launchTarget = readRunningMarkerFile(context, RUNNING_LAUNCH_TARGET_FILE),
+            textEncoding = readRunningMarkerFile(context, RUNNING_TEXT_ENCODING_FILE),
+            font = readRunningMarkerFile(context, RUNNING_GAME_FONT_FILE)
+        )
     }
 
     fun getRunningLaunchTarget(context: Context): String? {
@@ -11723,12 +11987,7 @@ object GameCatalog {
             clearRunningGameRoot(context)
             return null
         }
-        return try {
-            val f = File(context.filesDir, RUNNING_LAUNCH_TARGET_FILE)
-            if (f.isFile) f.readText(Charsets.UTF_8).trim().takeIf { it.isNotEmpty() } else null
-        } catch (_: Throwable) {
-            null
-        }
+        return readRunningMarkerFile(context, RUNNING_LAUNCH_TARGET_FILE)
     }
 
     fun getRunningTextEncoding(context: Context): String? {
@@ -11736,12 +11995,15 @@ object GameCatalog {
             clearRunningGameRoot(context)
             return null
         }
-        return try {
-            val f = File(context.filesDir, RUNNING_TEXT_ENCODING_FILE)
-            if (f.isFile) f.readText(Charsets.UTF_8).trim().takeIf { it.isNotEmpty() } else null
-        } catch (_: Throwable) {
-            null
+        return readRunningMarkerFile(context, RUNNING_TEXT_ENCODING_FILE)
+    }
+
+    fun getRunningGameFont(context: Context): String? {
+        if (!isGameProcessRunning(context)) {
+            clearRunningGameRoot(context)
+            return null
         }
+        return readRunningMarkerFile(context, RUNNING_GAME_FONT_FILE)
     }
 
     fun isGameProcessRunning(context: Context): Boolean {
@@ -11820,21 +12082,54 @@ object GameCatalog {
             return
         }
         if (item.savedir == null) return
-        val isLegacySys3 = isLegacySystem3GameDir(item.path)
+        if (item.isLinked && (!item.path.isDirectory || item.path.listFiles() == null)) {
+            AlertDialog.Builder(activity)
+                .setTitle(R.string.error)
+                .setMessage(R.string.link_error_not_readable)
+                .setPositiveButton(R.string.ok, null)
+                .show()
+            return
+        }
+        val cachedEngine = item.cachedEngine
+        val isLegacySys3: Boolean
+        val isSys3x: Boolean
+        if (cachedEngine != null) {
+            isLegacySys3 = cachedEngine == GameEngine.SYSTEM13
+            isSys3x = cachedEngine == GameEngine.SYSTEM35 || cachedEngine == GameEngine.SYSTEM13
+        } else {
+            val fileNames = item.path.listFiles()?.mapNotNull { if (it.isFile) it.name else null }.orEmpty()
+            val resolved = withClassifyContext(fileNames) { ctx ->
+                when {
+                    ctx.isLegacySystem3 -> GameEngine.SYSTEM13
+                    ctx.isSystem3x -> GameEngine.SYSTEM35
+                    else -> GameEngine.SYSTEM4
+                }
+            }
+            item.cachedEngine = resolved
+            isLegacySys3 = resolved == GameEngine.SYSTEM13
+            isSys3x = resolved == GameEngine.SYSTEM35 || resolved == GameEngine.SYSTEM13
+        }
         val selectedBootEntry = System4BootEntry.getSelectedEntry(activity, item.path)
         val launchTarget = System4BootEntry.resolveLaunchTarget(item.path, selectedBootEntry)
         val effectiveBootEntry = selectedBootEntry.takeIf { it.isNotBlank() && it in System4BootEntry.listEntries(item.path) }.orEmpty()
         val selectedEncoding = if (isLegacySys3) GameTextEncoding.AUTO else GameTextEncoding.get(activity, item.path)
+        // Resolve the font in the UI process: the engine runs in ":game" and reads the
+        // selection from this intent instead of the shared preferences.
+        val selectedFont = if (isLegacySys3) null else GameFontSettings.resolveFontPath(activity, item.path)
         val saveDir = Item.resolveSaveDirForTarget(activity, item.path, launchTarget).also { it.mkdirs() }
+        val instanceKey = LinkedGameStorage.resolveSaveDirBaseName(activity, item.path)
         val targetRoot = item.path.path
-        val running = isGameProcessRunning(activity)
-        val runningRoot = if (running) getRunningGameRoot(activity) else null
-        val runningTarget = if (running) getRunningLaunchTarget(activity) else null
-        val runningEncoding = if (running) getRunningTextEncoding(activity) else null
+        val runningState = getRunningGameState(activity)
+        val running = runningState.running
+        val runningRoot = runningState.root
+        val runningTarget = runningState.launchTarget
+        val runningEncoding = runningState.textEncoding
+        val runningFont = runningState.font
         val targetMismatch = runningRoot != null && (
             runningRoot != targetRoot ||
-                (!isSystem3xGameDir(item.path) && !isLegacySys3 && runningTarget != null && runningTarget != launchTarget.path) ||
-                (!isLegacySys3 && runningEncoding != null && runningEncoding != GameTextEncoding.runningMarkerValue(selectedEncoding))
+                (!isSys3x && !isLegacySys3 && runningTarget != null && runningTarget != launchTarget.path) ||
+                (!isLegacySys3 && runningEncoding != null && runningEncoding != GameTextEncoding.runningMarkerValue(selectedEncoding)) ||
+                (!isLegacySys3 && runningFont != null && runningFont != GameFontSettings.runningMarkerValue(selectedFont))
             )
 
         if (running && targetMismatch) {
@@ -11847,7 +12142,7 @@ object GameCatalog {
                     waitForGameProcessExit(
                         activity = activity,
                         onExited = {
-                            startXSystem4Activity(activity, targetRoot, saveDir.path, effectiveBootEntry, selectedEncoding)
+                            startXSystem4Activity(activity, targetRoot, saveDir.path, effectiveBootEntry, selectedEncoding, selectedFont, instanceKey)
                         }
                     )
                 }
@@ -11861,13 +12156,13 @@ object GameCatalog {
             waitForGameProcessExit(
                 activity = activity,
                 onExited = {
-                    startXSystem4Activity(activity, targetRoot, saveDir.path, effectiveBootEntry, selectedEncoding)
+                    startXSystem4Activity(activity, targetRoot, saveDir.path, effectiveBootEntry, selectedEncoding, selectedFont, instanceKey)
                 }
             )
             return
         }
 
-        startXSystem4Activity(activity, targetRoot, saveDir.path, effectiveBootEntry, selectedEncoding)
+        startXSystem4Activity(activity, targetRoot, saveDir.path, effectiveBootEntry, selectedEncoding, selectedFont, instanceKey)
     }
 
     fun killRunningGameProcess(context: Context) {
@@ -11882,17 +12177,27 @@ object GameCatalog {
         clearRunningGameRoot(context)
     }
 
-    /** Shows the standard local-game import chooser for an archive/image or a directory. */
+    /** Shows the standard local-game import chooser for an archive/image, directory copy, or direct path link. */
+    @JvmOverloads
     fun showLocalGameImportDialog(
         activity: Activity,
         titleRes: Int,
         archiveReqCode: Int,
-        dirReqCode: Int
+        dirReqCode: Int,
+        onLinkDirectPath: (() -> Unit)? = null
     ) {
-        val options = arrayOf(
-            activity.getString(R.string.game_opt_zip),
-            activity.getString(R.string.game_opt_dir)
-        )
+        val options = if (onLinkDirectPath != null) {
+            arrayOf(
+                activity.getString(R.string.game_opt_zip),
+                activity.getString(R.string.game_opt_dir),
+                activity.getString(R.string.game_opt_link_path)
+            )
+        } else {
+            arrayOf(
+                activity.getString(R.string.game_opt_zip),
+                activity.getString(R.string.game_opt_dir)
+            )
+        }
         AlertDialog.Builder(activity)
             .setTitle(titleRes)
             .setItems(options) { _, which ->
@@ -11916,6 +12221,7 @@ object GameCatalog {
                             dirReqCode
                         )
                     }
+                    2 -> onLinkDirectPath?.invoke()
                 }
             }
             .setNegativeButton(R.string.cancel, null)
@@ -11927,7 +12233,9 @@ object GameCatalog {
         gameRoot: String,
         saveDir: String,
         bootEntry: String = "",
-        textEncoding: String = GameTextEncoding.AUTO
+        textEncoding: String = GameTextEncoding.AUTO,
+        gameFont: String? = null,
+        instanceKey: String? = null
     ) {
         val normalizedEncoding = GameTextEncoding.normalize(textEncoding)
         val i = Intent().apply {
@@ -11935,12 +12243,17 @@ object GameCatalog {
             addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             putExtra(XSystem4Activity.EXTRA_GAME_ROOT, gameRoot)
             putExtra(XSystem4Activity.EXTRA_SAVE_DIR, saveDir)
+            if (!instanceKey.isNullOrBlank()) {
+                putExtra(XSystem4Activity.EXTRA_INSTANCE_KEY, instanceKey)
+            }
             if (bootEntry.isNotBlank()) {
                 putExtra(XSystem4Activity.EXTRA_BOOT_ENTRY, bootEntry)
             }
             if (normalizedEncoding.isNotEmpty()) {
                 putExtra(XSystem4Activity.EXTRA_TEXT_ENCODING, normalizedEncoding)
             }
+            // Always present so a running game can tell "default font" from "no change".
+            putExtra(XSystem4Activity.EXTRA_GAME_FONT, gameFont.orEmpty())
         }
         context.startActivity(i)
     }

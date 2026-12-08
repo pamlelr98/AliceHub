@@ -2,6 +2,7 @@
 #define ALICEHUB_HUB_H
 
 #include "model.h"
+#include <stdint.h>
 
 typedef struct HubApp HubApp;
 typedef enum {
@@ -20,7 +21,17 @@ typedef struct {
     const char *label;
     const char *screen_id;
     bool (*available)(const HubGame *game);
+    const char *(*label_fn)(void);
 } HubActionEntry;
+
+static inline const char *hub_action_label(const HubActionEntry *entry)
+{
+    if (!entry)
+        return "";
+    if (entry->label_fn)
+        return entry->label_fn();
+    return entry->label ? entry->label : "";
+}
 
 bool hub_register_screen(HubApp *, const HubScreen *);
 bool hub_register_action(HubApp *, HubActionGroup, const HubActionEntry *);
@@ -70,6 +81,12 @@ typedef struct {
 bool hub_progress_publish(const HubProgress *);
 size_t hub_progress_snapshot(HubProgress *, size_t capacity);
 void hub_progress_remove(const char *id);
+void hub_notify_redraw(void);
+uint64_t hub_redraw_generation(void);
+#ifdef ALICEHUB_LINUX
+void hub_progress_set_wakeup(uint32_t sdl_event_type);
+void hub_progress_clear_wakeup(void);
+#endif
 
 void hub_register_features(HubApp *);
 bool hub_https_ready(void);

@@ -43,6 +43,8 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 internal data class ErrorDialogButtonSpec(
@@ -88,6 +90,14 @@ internal object ErrorReportKit {
     private var pendingExportPayload: String? = null
 
     private var activeStandaloneDialog: Dialog? = null
+    private val pendingCrashCheckInFlight = AtomicBoolean(false)
+    @Volatile
+    private var latestCrashCheckHostRef: java.lang.ref.WeakReference<Activity>? = null
+    private val crashScanExecutor by lazy {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "AliceHub crash scan").apply { isDaemon = true }
+        }
+    }
 
     private val epochLineRegex = Regex("""^(Timestamp\s*:\s*)epoch:(\d+)\s*$""", RegexOption.MULTILINE)
     private val whitespaceRegex = Regex("""\s+""")
@@ -196,14 +206,32 @@ internal object ErrorReportKit {
     fun checkAndShowPendingCrash(activity: Activity) {
         if (activity.isFinishing || activity.isDestroyed) return
         if (activeStandaloneDialog?.isShowing == true) return
-        if (isGameProcessRunning(activity)) return
+        latestCrashCheckHostRef = java.lang.ref.WeakReference(activity)
+        if (!pendingCrashCheckInFlight.compareAndSet(false, true)) return
 
-        val (targetFile, newestEffectiveTime) = findPendingCrashFile(activity) ?: return
-        val now = System.currentTimeMillis()
-        val seenMtime = readSeenCrashMtime(activity)
-        writeSeenCrashMtime(activity, maxOf(seenMtime, now, minOf(newestEffectiveTime, now + 60_000L)))
-        val report = buildFromLogFile(activity, targetFile)
-        showReportDialog(activity, report)
+        val appCtx = activity.applicationContext
+        val activityRef = java.lang.ref.WeakReference(activity)
+        crashScanExecutor.execute {
+            try {
+                if (isGameProcessRunning(appCtx)) return@execute
+                val (targetFile, newestEffectiveTime) = findPendingCrashFile(appCtx) ?: return@execute
+                val report = buildFromLogFile(appCtx, targetFile)
+                Handler(Looper.getMainLooper()).post {
+                    val primary = activityRef.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+                    val host = primary ?: latestCrashCheckHostRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+                        ?: return@post
+                    if (activeStandaloneDialog?.isShowing == true) return@post
+                    val now = System.currentTimeMillis()
+                    val seenMtime = readSeenCrashMtime(appCtx)
+                    writeSeenCrashMtime(appCtx, maxOf(seenMtime, now, minOf(newestEffectiveTime, now + 60_000L)))
+                    showReportDialog(host, report)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Background pending crash check failed", t)
+            } finally {
+                pendingCrashCheckInFlight.set(false)
+            }
+        }
     }
 
     fun selectLatestErrorLogFile(candidates: Collection<File>): File? {
@@ -248,6 +276,35 @@ internal object ErrorReportKit {
         }
         val report = buildFromLogFile(activity, latest)
         return showReportDialog(activity, report)
+    }
+
+    /** Scans and parses the latest crash/error log off the UI thread before displaying the dialog. */
+    fun showLatestErrorLogAsync(activity: Activity, onDialogShown: ((Dialog) -> Unit)? = null) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val appCtx = activity.applicationContext
+        val activityRef = java.lang.ref.WeakReference(activity)
+        crashScanExecutor.execute {
+            val report = try {
+                val latest = findLatestErrorLogFile(appCtx)
+                latest?.let { buildFromLogFile(appCtx, it) }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to load latest error log", t)
+                null
+            }
+            Handler(Looper.getMainLooper()).post {
+                val host = activityRef.get() ?: return@post
+                if (host.isFinishing || host.isDestroyed) return@post
+                if (report == null) {
+                    val lctx = AppSettings.wrapThemeContext(host)
+                    Toast.makeText(lctx, R.string.error_log_empty, Toast.LENGTH_SHORT).show()
+                } else {
+                    val dlg = showReportDialog(host, report)
+                    if (dlg != null) {
+                        onDialogShown?.invoke(dlg)
+                    }
+                }
+            }
+        }
     }
 
     fun showFromFile(activity: Activity, file: File) {

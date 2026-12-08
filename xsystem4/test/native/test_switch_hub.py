@@ -1233,7 +1233,8 @@ int main(void)
     assert(cJSON_IsFalse(cJSON_GetObjectItem(json, "hasCommonSystemData")));
     cJSON_Delete(json);
 }
-""", extra=["-DMODIFIER_OFFLINE_ONLY", str(HUB / "save_presets.c"), str(ENGINE / "src/modifier.c"),
+""", extra=["-DMODIFIER_OFFLINE_ONLY", str(HUB / "save_presets.c"), str(HUB / "model.c"),
+               str(ENGINE / "src/modifier.c"),
                str(ENGINE / "src/cJSON.c"), *(str(SYS4 / f"src/{s}.c") for s in sources)],
             libraries=["-lz", "-lm"], setup=assets)
 
@@ -2247,6 +2248,17 @@ int main(void)
     assert(access("cache/nested", F_OK) && !access(".downloads/data", F_OK));
     storage = hub_support_storage(".");
     assert(storage.sizes_ok && storage.cache == 0 && storage.games == 4 && storage.saves == 5);
+    /* Verify clearing >64 cache files without touching an active .local-import-v1 workspace */
+    assert(!mkdir(".local-import-v1", 0700) && !mkdir(".local-import-v1/source", 0700));
+    write_file(".local-import-v1/source/companion.afa", "active");
+    for (int i = 0; i < 70; ++i) {
+        char fpath[64];
+        snprintf(fpath, sizeof(fpath), "cache/f_%03d.tmp", i);
+        write_file(fpath, "tmp");
+    }
+    assert(hub_support_clear_cache("."));
+    assert(access("cache/f_069.tmp", F_OK) != 0);
+    assert(!access(".local-import-v1/source/companion.afa", F_OK));
     assert(!rmdir("cache") && !symlink("system3/games", "cache"));
     assert(!hub_support_clear_cache(".") && !access("system3/games/data", F_OK));
     assert(!hub_support_export_error("."));
@@ -2862,12 +2874,14 @@ int main(void)
             root = Path(tmp)
             exe = root / "test"
             (root / "switch.h").write_text(
-                "int fsdevCommitDevice(const char *device);\n#define R_FAILED(result) ((result) != 0)\n"
+                "int fsdevCommitDevice(const char *device);\n"
+                "int fsdevDeleteDirectoryRecursively(const char *path);\n"
+                "#define R_FAILED(result) ((result) != 0)\n"
             )
             fs_util = root / "fs_util.o"
             subprocess.run(
-                ["cc", "-std=gnu11", "-D__SWITCH__", "-I", str(root), "-c", str(hub / "fs_util.c"),
-                 "-o", str(fs_util)], check=True,
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-D__SWITCH__", "-I", str(root),
+                 "-c", str(hub / "fs_util.c"), "-o", str(fs_util)], check=True,
             )
             subprocess.run(
                 ["cc", "-std=gnu11", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
@@ -2909,6 +2923,12 @@ int fsdevCommitDevice(const char *device)
         _exit(43);
     }
     return 0;
+}
+
+int fsdevDeleteDirectoryRecursively(const char *path)
+{
+    (void)path;
+    return -1;
 }
 
 FILE *__real_fopen(const char *path, const char *mode);
@@ -3852,4 +3872,457 @@ class OpenSourceLicensesCompletenessTest(unittest.TestCase):
             ios_swift = (REPO / "ios/App/HubToolsView.swift").read_text(encoding="utf-8")
             swift_entries = set(re.findall(r'\.init\(fileName:\s*"([^"]+)"', ios_swift))
             self.assertEqual(ios_files, swift_entries)
+
+
+class LinuxAppImageAndSteamOverlayTest(unittest.TestCase):
+    def test_strip_steam_overlay_preload_filters_only_gameoverlayrenderer(self):
+        src = (HUB / "platform_linux.c").read_text(encoding="utf-8")
+        fn = re.search(
+            r"^static bool strip_steam_overlay_preload\([^\n]*\)\n\{\n.*?^\}",
+            src,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(fn, "strip_steam_overlay_preload missing from platform_linux.c")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_preload"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                input=r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+""" + fn.group(0) + r"""
+int main(void)
+{
+    char out[512];
+    /* Typical Steam Deck Gaming Mode LD_PRELOAD (32-bit + 64-bit) -> becomes empty */
+    assert(strip_steam_overlay_preload(
+        "/home/deck/.local/share/Steam/ubuntu12_32/gameoverlayrenderer.so:"
+        "/home/deck/.local/share/Steam/ubuntu12_64/gameoverlayrenderer.so",
+        out, sizeof(out)) == true);
+    assert(out[0] == '\0');
+
+    /* Preserves non-Steam preloads with colon or space separators */
+    assert(strip_steam_overlay_preload(
+        "/usr/lib/libmangohud.so:/home/deck/.steam/ubuntu12_64/gameoverlayrenderer.so /opt/custom.so",
+        out, sizeof(out)) == true);
+    assert(strcmp(out, "/usr/lib/libmangohud.so:/opt/custom.so") == 0);
+
+    /* Bare basename gameoverlayrenderer.so */
+    assert(strip_steam_overlay_preload("gameoverlayrenderer.so", out, sizeof(out)) == true);
+    assert(out[0] == '\0');
+
+    /* Unrelated LD_PRELOAD is left untouched (returns false) */
+    assert(strip_steam_overlay_preload("/usr/lib/libjemalloc.so.2", out, sizeof(out)) == false);
+    assert(strcmp(out, "/usr/lib/libjemalloc.so.2") == 0);
+
+    /* NULL or empty */
+    assert(strip_steam_overlay_preload(NULL, out, sizeof(out)) == false);
+    assert(strip_steam_overlay_preload("", out, sizeof(out)) == false);
+    return 0;
+}
+""",
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_build_appimage_script_scrubs_and_rejects_host_gpu_display_audio_libs(self):
+        script = REPO / "cmake/linux/build-appimage.sh"
+        text = script.read_text(encoding="utf-8")
+        self.assertIn("libGLESv2.so*", text)
+        self.assertIn("libwayland-*.so*", text)
+        self.assertIn("libpulse*.so*", text)
+        self.assertIn("libsystemd.so*", text)
+        self.assertIn("scrub_forbidden_host_libs", text)
+        self.assertIn("verify_no_forbidden_host_libs", text)
+        self.assertIn("--exclude-library", text)
+        self.assertGreaterEqual(text.count('"${LINUXDEPLOY_EXCLUDE_ARGS[@]}"'), 2)
+
+        cmake_text = (REPO / "xsystem4/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("CGLM_ALL_UNALIGNED", cmake_text)
+        self.assertNotIn("CGLM_ALL_UNALIGNED_ACCESS", cmake_text)
+
+        # Extract the shell helper block and run it against a mock AppDir/usr/lib
+        m = re.search(
+            r"FORBIDDEN_HOST_LIB_PATTERNS=\(.*?^verify_no_forbidden_host_libs\(\) \{.*?^\}",
+            text,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(m, "Could not locate scrub/verify shell helpers in build-appimage.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            lib_dir = Path(tmp) / "usr/lib"
+            lib_dir.mkdir(parents=True)
+            # Forbidden host libs that linuxdeploy previously bundled
+            for bad in (
+                "libGLESv2.so.2",
+                "libEGL.so.1",
+                "libwayland-egl.so.1",
+                "libwayland-cursor.so.0",
+                "libwayland-server.so.0",
+                "libpulse.so.0",
+                "libpulsecommon-15.99.so",
+                "libdbus-1.so.3",
+                "libsystemd.so.0",
+                "libXext.so.6",
+                "libxcb-randr.so.0",
+                "libxkbcommon.so.0",
+            ):
+                (lib_dir / bad).write_bytes(b"mock")
+            # Legitimate portable codec libs + mock libSDL2-2.0.so.0
+            for good in ("libSDL2-2.0.so.0", "libsndfile.so.1", "libpng16.so.16", "libwebp.so.7"):
+                (lib_dir / good).write_bytes(b"mock")
+
+            check_sh = m.group(0) + f"""
+set -euo pipefail
+# Before scrub: verification MUST fail
+if verify_no_forbidden_host_libs "{lib_dir}" >/dev/null 2>&1; then
+  echo "Expected verify_no_forbidden_host_libs to reject bundled host libs" >&2
+  exit 1
+fi
+scrub_forbidden_host_libs "{lib_dir}" >/dev/null
+# After scrub: verification MUST succeed
+verify_no_forbidden_host_libs "{lib_dir}" >/dev/null
+"""
+            subprocess.run(["bash", "-c", check_sh], check=True)
+            remaining = {p.name for p in lib_dir.iterdir()}
+            self.assertEqual(remaining, {"libSDL2-2.0.so.0", "libsndfile.so.1", "libpng16.so.16", "libwebp.so.7"})
+
+    def test_settings_persists_ui_language_and_stays_backwards_compatible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_lang_settings"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(HUB), str(HUB / "model.c"), "-x", "c", "-", "-o", str(exe)],
+                input=r"""
+#include "model.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void)
+{
+    HubSettings s;
+    assert(hub_settings_load(".", &s));
+    assert(s.sort == HUB_SORT_NAME && s.language == HUB_LANG_AUTO);
+
+    /* Legacy 2-line settings file loads with HUB_LANG_AUTO */
+    FILE *fp = fopen("settings", "wb");
+    assert(fp && fputs("alicehub-settings 1\nengine\n", fp) >= 0 && !fclose(fp));
+    assert(hub_settings_load(".", &s));
+    assert(s.sort == HUB_SORT_ENGINE && s.language == HUB_LANG_AUTO);
+
+    /* Explicit language round-trips for ZH, JA, EN and AUTO */
+    s.language = HUB_LANG_ZH;
+    assert(hub_settings_save(".", &s));
+    assert(hub_settings_load(".", &s) && s.sort == HUB_SORT_ENGINE && s.language == HUB_LANG_ZH);
+
+    s.sort = HUB_SORT_NAME;
+    s.language = HUB_LANG_JA;
+    assert(hub_settings_save(".", &s));
+    assert(hub_settings_load(".", &s) && s.sort == HUB_SORT_NAME && s.language == HUB_LANG_JA);
+
+    s.language = HUB_LANG_EN;
+    assert(hub_settings_save(".", &s));
+    assert(hub_settings_load(".", &s) && s.language == HUB_LANG_EN);
+
+    s.language = HUB_LANG_AUTO;
+    assert(hub_settings_save(".", &s));
+    assert(hub_settings_load(".", &s) && s.language == HUB_LANG_AUTO);
+
+    /* Explicit "auto" on line 3 is also accepted */
+    fp = fopen("settings", "wb");
+    assert(fp && fputs("alicehub-settings 1\nname\nauto\n", fp) >= 0 && !fclose(fp));
+    assert(hub_settings_load(".", &s) && s.sort == HUB_SORT_NAME && s.language == HUB_LANG_AUTO);
+
+    /* Unknown language token or extra lines are rejected and reset defaults */
+    fp = fopen("settings", "wb");
+    assert(fp && fputs("alicehub-settings 1\nname\nfr\n", fp) >= 0 && !fclose(fp));
+    assert(!hub_settings_load(".", &s) && s.sort == HUB_SORT_NAME && s.language == HUB_LANG_AUTO);
+
+    fp = fopen("settings", "wb");
+    assert(fp && fputs("alicehub-settings 1\nname\nzh\nextra\n", fp) >= 0 && !fclose(fp));
+    assert(!hub_settings_load(".", &s) && s.sort == HUB_SORT_NAME && s.language == HUB_LANG_AUTO);
+
+    /* hub_language_apply + hub_tr */
+    hub_language_apply(HUB_LANG_AUTO, 2);
+    assert(hub_effective_language() == HUB_LANG_ZH);
+    assert(!strcmp(hub_tr("中", "日", "EN"), "中"));
+    hub_language_apply(HUB_LANG_JA, 2);
+    assert(hub_effective_language() == HUB_LANG_JA);
+    assert(!strcmp(hub_tr("中", "日", "EN"), "日"));
+    hub_language_apply(HUB_LANG_EN, 2);
+    assert(hub_effective_language() == HUB_LANG_EN);
+    assert(!strcmp(hub_tr("中", "日", "EN"), "EN"));
+    hub_language_apply(HUB_LANG_AUTO, 1);
+    assert(hub_effective_language() == HUB_LANG_JA);
+    return 0;
+}
+""",
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], cwd=tmp, check=True)
+
+    def test_linux_system_language_honors_gnu_language_env_and_c_boundaries(self):
+        src = (HUB / "platform_linux.c").read_text(encoding="utf-8")
+        m = re.search(
+            r"static bool locale_tag_matches\(.*?^int hub_system_language\(void\)\n\{.*?^\}",
+            src,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(m, "hub_system_language helper missing from platform_linux.c")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_linux_lang"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                input=r"""
+#define _GNU_SOURCE
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+""" + m.group(0) + r"""
+static void clear_env(void)
+{
+    unsetenv("LANGUAGE");
+    unsetenv("LC_ALL");
+    unsetenv("LC_MESSAGES");
+    unsetenv("LANG");
+    unsetenv("LC_CTYPE");
+}
+
+int main(void)
+{
+    /* CachyOS / KDE Plasma: LANG=en_US.UTF-8 + LANGUAGE=zh_CN:en_US -> Chinese (2) */
+    clear_env();
+    setenv("LANG", "en_US.UTF-8", 1);
+    setenv("LANGUAGE", "zh_CN:en_US", 1);
+    assert(hub_system_language() == 2);
+
+    /* LANGUAGE colon list skips empty and C/POSIX entries */
+    clear_env();
+    setenv("LANGUAGE", ":C:POSIX:ja_JP:en_US", 1);
+    assert(hub_system_language() == 1);
+
+    /* LANGUAGE skips unsupported locales to reach a supported fallback */
+    clear_env();
+    setenv("LANG", "en_US.UTF-8", 1);
+    setenv("LANGUAGE", "ko_KR:ja_JP", 1);
+    assert(hub_system_language() == 1);
+
+    /* LANGUAGE with only unsupported locales falls back to English instead of LANG */
+    clear_env();
+    setenv("LANG", "zh_CN.UTF-8", 1);
+    setenv("LANGUAGE", "fr_FR:de_DE", 1);
+    assert(hub_system_language() == 0);
+
+    /* LANGUAGE explicit en_US wins over LANG=zh_CN.UTF-8 */
+    clear_env();
+    setenv("LANGUAGE", "en_US:zh_CN", 1);
+    setenv("LANG", "zh_CN.UTF-8", 1);
+    assert(hub_system_language() == 0);
+
+    /* Strict LC_ALL=C disables LANGUAGE per GNU gettext */
+    clear_env();
+    setenv("LC_ALL", "C", 1);
+    setenv("LANGUAGE", "zh_CN", 1);
+    assert(hub_system_language() == 0);
+
+    /* Strict LC_MESSAGES=C without LC_ALL disables LANGUAGE and LANG fallback */
+    clear_env();
+    setenv("LANG", "en_US.UTF-8", 1);
+    setenv("LC_MESSAGES", "C", 1);
+    setenv("LANGUAGE", "ja", 1);
+    assert(hub_system_language() == 0);
+
+    /* Strict LANG=POSIX without LC_ALL/LC_MESSAGES disables LANGUAGE and LC_CTYPE fallback */
+    clear_env();
+    setenv("LANG", "POSIX", 1);
+    setenv("LC_CTYPE", "zh_CN.UTF-8", 1);
+    setenv("LANGUAGE", "zh_CN", 1);
+    assert(hub_system_language() == 0);
+
+    /* LC_ALL=C.UTF-8 does NOT block LANGUAGE or LANG fallback */
+    clear_env();
+    setenv("LC_ALL", "C.UTF-8", 1);
+    setenv("LANG", "zh_CN.UTF-8", 1);
+    assert(hub_system_language() == 2);
+
+    /* Czech cs_CZ.UTF-8 must NOT be mistaken for C locale */
+    clear_env();
+    setenv("LANG", "cs_CZ.UTF-8", 1);
+    setenv("LC_CTYPE", "zh_CN.UTF-8", 1);
+    assert(hub_system_language() == 0);
+
+    /* LC_MESSAGES overrides LANG */
+    clear_env();
+    setenv("LC_MESSAGES", "ja_JP.UTF-8", 1);
+    setenv("LANG", "en_US.UTF-8", 1);
+    assert(hub_system_language() == 1);
+
+    /* LC_CTYPE fallback when others unset */
+    clear_env();
+    setenv("LC_CTYPE", "zh_TW.UTF-8", 1);
+    assert(hub_system_language() == 2);
+
+    /* All unset -> English (0) */
+    clear_env();
+    assert(hub_system_language() == 0);
+    return 0;
+}
+""",
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_settings_screen_switches_ui_language_live_with_dynamic_action_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_settings_lang_screen"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(HUB), str(HUB / "settings.c"), str(HUB / "model.c"),
+                 "-x", "c", "-", "-o", str(exe)],
+                input=r"""
+#include "hub.h"
+#include "platform.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+struct HubApp {
+    HubSettings settings;
+    const HubScreen *screens[8];
+    size_t screen_count;
+    const HubActionEntry *action;
+    char pushed[32];
+    int pops;
+    char heading_title[128];
+    char row_titles[8][128];
+    char row_subtitles[8][128];
+    size_t row_count;
+};
+
+static int fake_sys_lang = 0;
+
+int hub_system_language(void) { return fake_sys_lang; }
+const char *hub_storage_label(void) { return hub_tr("本地存储", "ローカルストレージ", "Local storage"); }
+bool hub_register_screen(HubApp *app, const HubScreen *s) { app->screens[app->screen_count++] = s; return true; }
+const HubActionEntry *hub_action_entry(const HubApp *app, HubActionGroup g, const HubGame *game, size_t idx)
+{
+    (void)g; (void)game;
+    return idx == 0 ? app->action : NULL;
+}
+bool hub_push(HubApp *app, const char *id, const HubGame *g) { (void)g; snprintf(app->pushed, sizeof(app->pushed), "%s", id); return true; }
+bool hub_pop(HubApp *app) { app->pops++; return true; }
+void hub_dialog(HubApp *app, const char *t, const char *d) { (void)app; (void)t; (void)d; assert(0); }
+void hub_toast(HubApp *app, const char *m) { (void)app; (void)m; }
+bool hub_refresh_library(HubApp *app) { (void)app; return true; }
+HubSettings *hub_settings(HubApp *app) { return &app->settings; }
+bool hub_apply_settings(HubApp *app, const HubSettings *s)
+{
+    if (!hub_settings_save(".", s)) return false;
+    app->settings = *s;
+    hub_language_apply(s->language, hub_system_language());
+    return true;
+}
+bool hub_move_focus(size_t *f, size_t count, size_t cols, size_t page, HubInput ev)
+{
+    (void)cols; (void)page;
+    if (ev == HUB_DOWN && *f + 1 < count) { ++*f; return true; }
+    if (ev == HUB_UP && *f > 0) { --*f; return true; }
+    return false;
+}
+void hub_heading(HubApp *app, const char *title, const char *sub)
+{
+    (void)sub;
+    snprintf(app->heading_title, sizeof(app->heading_title), "%s", title);
+}
+void hub_list(HubApp *app, size_t count, size_t focus, HubItems items, const void *data)
+{
+    (void)focus;
+    app->row_count = count;
+    for (size_t i = 0; i < count && i < 8; ++i) {
+        HubItem it = items(data, i);
+        snprintf(app->row_titles[i], sizeof(app->row_titles[i]), "%s", it.title ? it.title : "");
+        snprintf(app->row_subtitles[i], sizeof(app->row_subtitles[i]), "%s", it.subtitle ? it.subtitle : "");
+    }
+}
+void hub_hints_extra(HubApp *app, const char *c, const char *b, const char *a, const char *s, bool p)
+{
+    (void)app; (void)c; (void)b; (void)a; (void)s; (void)p;
+}
+
+static const char *sample_dynamic_label(void)
+{
+    return hub_tr("导入本地游戏", "ローカルゲームをインポート", "Import local game");
+}
+
+int main(void)
+{
+    static const HubActionEntry dyn = {.screen_id = "local-import.files", .label_fn = sample_dynamic_label};
+    HubApp app = {.action = &dyn};
+    assert(hub_register_settings_screen(&app));
+    assert(app.screen_count == 2);
+    const HubScreen *settings = app.screens[0];
+    const HubScreen *lang_screen = app.screens[1];
+    assert(!strcmp(settings->id, "settings"));
+    assert(!strcmp(lang_screen->id, "settings.language"));
+
+    /* Initial English auto */
+    hub_language_apply(HUB_LANG_AUTO, 0);
+    size_t focus = 0;
+    settings->draw(&app, &focus, NULL);
+    assert(!strcmp(app.heading_title, "Settings"));
+    assert(!strcmp(app.row_titles[0], "Language"));
+    assert(!strcmp(app.row_titles[3], "Import local game"));
+
+    /* Press confirm on row 0 -> opens settings.language */
+    assert(settings->input(&app, &focus, NULL, HUB_CONFIRM));
+    assert(!strcmp(app.pushed, "settings.language"));
+
+    /* Select Simplified Chinese (index 1) -> applies immediately and persists */
+    size_t lfocus = (size_t)-1;
+    lang_screen->draw(&app, &lfocus, NULL);
+    assert(lfocus == HUB_LANG_AUTO);
+    assert(!strcmp(app.row_titles[1], "简体中文"));
+    assert(!strcmp(app.row_titles[2], "日本語"));
+    assert(!strcmp(app.row_titles[3], "English"));
+    assert(lang_screen->input(&app, &lfocus, NULL, HUB_DOWN));
+    assert(lfocus == HUB_LANG_ZH);
+    assert(lang_screen->input(&app, &lfocus, NULL, HUB_CONFIRM));
+    assert(app.pops == 1);
+    assert(app.settings.language == HUB_LANG_ZH);
+
+    /* Settings & dynamic HubActionEntry immediately render in Chinese */
+    settings->draw(&app, &focus, NULL);
+    assert(!strcmp(app.heading_title, "设置"));
+    assert(!strcmp(app.row_titles[0], "界面语言"));
+    assert(!strcmp(app.row_subtitles[0], "简体中文"));
+    assert(!strcmp(app.row_titles[3], "导入本地游戏"));
+
+    /* Left/Right on row 0 cycles language inline (ZH -> JA) */
+    assert(settings->input(&app, &focus, NULL, HUB_RIGHT));
+    assert(app.settings.language == HUB_LANG_JA);
+    settings->draw(&app, &focus, NULL);
+    assert(!strcmp(app.heading_title, "設定"));
+    assert(!strcmp(app.row_titles[3], "ローカルゲームをインポート"));
+
+    /* Reload from disk verifies persistence */
+    HubSettings reloaded;
+    assert(hub_settings_load(".", &reloaded));
+    assert(reloaded.language == HUB_LANG_JA);
+    return 0;
+}
+""",
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], cwd=tmp, check=True)
+
+
 

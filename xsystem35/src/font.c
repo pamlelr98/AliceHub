@@ -81,6 +81,7 @@ static struct {
 	int index[FONTTYPEMAX];
 	FT_Face face[FONTTYPEMAX];  // opened on first use, shared between all sizes
 	bool face_is_fallback[FONTTYPEMAX];
+	bool face_is_user[FONTTYPEMAX];
 	int8_t face_has_chs[FONTTYPEMAX];  // 0 = unchecked, 1 = has 0x8fd9, -1 = missing
 	FT_Face fallback_face[FONTTYPEMAX][2];  // [0] default/SJIS, [1] GBK/UTF8 (SC)
 	bool fallback_checked[FONTTYPEMAX][2];
@@ -99,6 +100,84 @@ static struct {
 	uint8_t *data;
 	size_t size;
 } gz_font_cache[GZ_FONT_CACHE_MAX];
+
+#if defined(_WIN32) || defined(__ANDROID__)
+#define RW_FONT_CACHE_MAX 8
+static struct {
+	char *key;
+	FT_Byte *data;
+	size_t size;
+} rw_font_cache[RW_FONT_CACHE_MAX];
+#endif
+
+#define TTC_SC_CACHE_MAX 8
+static struct {
+	char *path;
+	FT_Long sc_index;
+} ttc_sc_cache[TTC_SC_CACHE_MAX];
+
+static void free_memory_face_buf(void *obj) {
+	FT_Face face = (FT_Face)obj;
+	if (face && face->generic.data) {
+		free(face->generic.data);
+		face->generic.data = NULL;
+	}
+}
+
+static FT_Long ttc_sc_cache_get(const char *path) {
+	if (!path)
+		return -1;
+	for (int i = 0; i < TTC_SC_CACHE_MAX; i++) {
+		if (ttc_sc_cache[i].path && !strcmp(ttc_sc_cache[i].path, path))
+			return ttc_sc_cache[i].sc_index;
+	}
+	return -1;
+}
+
+static void ttc_sc_cache_put(const char *path, FT_Long sc_index) {
+	if (!path || sc_index < 0)
+		return;
+	for (int i = 0; i < TTC_SC_CACHE_MAX; i++) {
+		if (ttc_sc_cache[i].path && !strcmp(ttc_sc_cache[i].path, path)) {
+			ttc_sc_cache[i].sc_index = sc_index;
+			return;
+		}
+	}
+	for (int i = 0; i < TTC_SC_CACHE_MAX; i++) {
+		if (!ttc_sc_cache[i].path) {
+			ttc_sc_cache[i].path = strdup(path);
+			if (ttc_sc_cache[i].path)
+				ttc_sc_cache[i].sc_index = sc_index;
+			return;
+		}
+	}
+}
+
+// Font picked in the Android font settings (-ttfont_gothic/-ttfont_mincho). The UI
+// polls font_user_font_status() after launch to tell the player whether it loaded.
+static char *user_font_name[FONTTYPEMAX];
+static bool user_font_requested;
+static bool user_font_loaded;
+static bool user_font_failed;
+
+void font_note_user_font(FontType type, const char *path) {
+	if (type >= FONTTYPEMAX || !path || !path[0])
+		return;
+	free(user_font_name[type]);
+	user_font_name[type] = strdup(path);
+	if (user_font_name[type])
+		__atomic_store_n(&user_font_requested, true, __ATOMIC_RELEASE);
+}
+
+int font_user_font_status(void) {
+	if (!__atomic_load_n(&user_font_requested, __ATOMIC_ACQUIRE))
+		return 0;
+	if (__atomic_load_n(&user_font_failed, __ATOMIC_ACQUIRE))
+		return 3;
+	if (__atomic_load_n(&user_font_loaded, __ATOMIC_ACQUIRE))
+		return 2;
+	return 1;
+}
 
 static bool has_gz_suffix(const char *path) {
 	size_t len = path ? strlen(path) : 0;
@@ -203,16 +282,36 @@ static FT_Face open_gzipped_face(const char *path, int index) {
 		return NULL;
 	}
 	FT_Select_Charmap(face, FT_ENCODING_UNICODE);
-	gz_font_cache[slot].path = strdup(path);
-	gz_font_cache[slot].data = out;
-	gz_font_cache[slot].size = out_len;
+	char *path_copy = strdup(path);
+	if (path_copy) {
+		gz_font_cache[slot].path = path_copy;
+		gz_font_cache[slot].data = out;
+		gz_font_cache[slot].size = out_len;
+	} else {
+		face->generic.data = out;
+		face->generic.finalizer = free_memory_face_buf;
+	}
 	return face;
 }
 
 #if defined(_WIN32) || defined(__ANDROID__)
-// Create a face from the whole content of `rw`. The memory holding the font
-// file must outlive the face, and faces are never closed, so it is never freed.
-static FT_Face face_from_rwops(SDL_IOStream *rw, int index) {
+static FT_Face face_from_rw_cache(const char *cache_key, int index) {
+	if (!cache_key)
+		return NULL;
+	for (int i = 0; i < RW_FONT_CACHE_MAX; i++) {
+		if (rw_font_cache[i].key && !strcmp(rw_font_cache[i].key, cache_key) && rw_font_cache[i].data) {
+			FT_Face face = NULL;
+			if (FT_New_Memory_Face(ft_library, rw_font_cache[i].data, (FT_Long)rw_font_cache[i].size, index, &face) == 0)
+				return face;
+			return NULL;
+		}
+	}
+	return NULL;
+}
+
+// Create a face from the whole content of `rw`, caching the buffer by `cache_key`
+// so repeated opens share a single allocation and `font_fini()` frees it cleanly.
+static FT_Face face_from_rwops(const char *cache_key, SDL_IOStream *rw, int index) {
 	Sint64 size = SDL_GetIOSize(rw);
 	if (size <= 0) {
 		SDL_CloseIO(rw);
@@ -236,11 +335,28 @@ static FT_Face face_from_rwops(SDL_IOStream *rw, int index) {
 		return NULL;
 	}
 
-	FT_Face face;
+	FT_Face face = NULL;
 	if (FT_New_Memory_Face(ft_library, buf, (FT_Long)size, index, &face)) {
 		free(buf);
 		return NULL;
 	}
+	if (cache_key) {
+		for (int i = 0; i < RW_FONT_CACHE_MAX; i++) {
+			if (!rw_font_cache[i].data) {
+				char *key_copy = strdup(cache_key);
+				if (key_copy) {
+					rw_font_cache[i].key = key_copy;
+					rw_font_cache[i].data = buf;
+					rw_font_cache[i].size = (size_t)size;
+					return face;
+				}
+				break;
+			}
+		}
+	}
+	// Fallback when cache is full: free buffer automatically when the face is closed.
+	face->generic.data = buf;
+	face->generic.finalizer = free_memory_face_buf;
 	return face;
 }
 #endif
@@ -257,10 +373,12 @@ static FT_Face open_face(const char *name, int index) {
 	if (system_font && FT_New_Face(ft_library, system_font, index, &face))
 		face = NULL;
 
+	if (!face)
+		face = face_from_rw_cache(name, index);
 	if (!face) {
 		SDL_IOStream *res = open_resource(name, "fonts");
 		if (res)
-			face = face_from_rwops(res, index);
+			face = face_from_rwops(name, res, index);
 	}
 #endif
 	if (!face && FT_New_Face(ft_library, name, index, &face))
@@ -270,10 +388,12 @@ static FT_Face open_face(const char *name, int index) {
 	// through SDL_IOFromFile. (It is not used as the first choice because it
 	// does not resolve a relative path against the current directory, which a
 	// custom font specified in .xsys35rc may use.)
+	if (!face)
+		face = face_from_rw_cache(name, index);
 	if (!face) {
 		SDL_IOStream *rw = SDL_IOFromFile(name, "rb");
 		if (rw)
-			face = face_from_rwops(rw, index);
+			face = face_from_rwops(name, rw, index);
 	}
 #endif
 	if (face) {
@@ -289,37 +409,95 @@ static bool is_sc_face_name(const char *family) {
 	return strstr(family, " SC") != NULL || strstr(family, "CN") != NULL;
 }
 
+static unsigned long ttc_probe_stream_read(FT_Stream stream, unsigned long offset,
+		unsigned char *buffer, unsigned long count) {
+	FILE *fp = (FILE *)stream->descriptor.pointer;
+	if (!fp || fseek(fp, (long)offset, SEEK_SET) != 0)
+		return count == 0 ? 1 : 0;
+	if (count == 0)
+		return 0;
+	return (unsigned long)fread(buffer, 1, count, fp);
+}
+
+static void ttc_probe_stream_close(FT_Stream stream) {
+	(void)stream;
+}
+
 static void select_sc_ttc_face(const char *path, FT_Face *face_io) {
 	FT_Face cur = *face_io;
 	if ((this.encoding != GBK && this.encoding != UTF8 && !chs_tbl_is_loaded()) || !cur || cur->num_faces <= 1)
 		return;
-	if (is_sc_face_name(cur->family_name) && strstr(cur->family_name, "Mono") != NULL)
+	if (is_sc_face_name(cur->family_name) && strstr(cur->family_name, "Mono") != NULL) {
+		ttc_sc_cache_put(path, cur->face_index);
 		return;
+	}
 
-	FT_Long num_faces = cur->num_faces;
-	FT_Face fallback_sc = NULL;
-	for (FT_Long i = 1; i < num_faces; i++) {
-		FT_Face cand = NULL;
-		if (FT_New_Face(ft_library, path, i, &cand) || !cand)
-			continue;
-		if (FT_Select_Charmap(cand, FT_ENCODING_UNICODE) == 0 && is_sc_face_name(cand->family_name)) {
-			if (strstr(cand->family_name, "Mono") != NULL) {
-				if (fallback_sc)
-					FT_Done_Face(fallback_sc);
+	FT_Long cached = ttc_sc_cache_get(path);
+	if (cached >= 0) {
+		if (cached != cur->face_index) {
+			FT_Face selected = NULL;
+			if (FT_New_Face(ft_library, path, cached, &selected) == 0 && selected) {
+				FT_Select_Charmap(selected, FT_ENCODING_UNICODE);
 				FT_Done_Face(cur);
-				*face_io = cand;
-				return;
-			}
-			if (!fallback_sc) {
-				fallback_sc = cand;
-				continue;
+				*face_io = selected;
 			}
 		}
-		FT_Done_Face(cand);
+		return;
 	}
-	if (fallback_sc) {
-		FT_Done_Face(cur);
-		*face_io = fallback_sc;
+
+	// Probe all sub-faces using a single open FILE* stream instead of reopening the TTC per face.
+	FILE *fp = fopen(path, "rb");
+	if (!fp)
+		return;
+	if (fseek(fp, 0L, SEEK_END) != 0) {
+		fclose(fp);
+		return;
+	}
+	long fsize = ftell(fp);
+	if (fsize <= 0) {
+		fclose(fp);
+		return;
+	}
+
+	FT_Long num_faces = cur->num_faces;
+	FT_Long best_idx = -1;
+	for (FT_Long i = 1; i < num_faces; i++) {
+		FT_StreamRec stream;
+		memset(&stream, 0, sizeof(stream));
+		stream.size = (unsigned long)fsize;
+		stream.descriptor.pointer = fp;
+		stream.read = ttc_probe_stream_read;
+		stream.close = ttc_probe_stream_close;
+
+		FT_Open_Args args;
+		memset(&args, 0, sizeof(args));
+		args.flags = FT_OPEN_STREAM;
+		args.stream = &stream;
+
+		FT_Face cand = NULL;
+		if (FT_Open_Face(ft_library, &args, i, &cand) || !cand)
+			continue;
+		bool ok_sc = (FT_Select_Charmap(cand, FT_ENCODING_UNICODE) == 0 && is_sc_face_name(cand->family_name));
+		bool is_mono = ok_sc && strstr(cand->family_name, "Mono") != NULL;
+		FT_Done_Face(cand);
+		if (is_mono) {
+			best_idx = i;
+			break;
+		}
+		if (ok_sc && best_idx < 0)
+			best_idx = i;
+	}
+	fclose(fp);
+
+	FT_Long chosen = best_idx >= 0 ? best_idx : cur->face_index;
+	ttc_sc_cache_put(path, chosen);
+	if (chosen != cur->face_index) {
+		FT_Face selected = NULL;
+		if (FT_New_Face(ft_library, path, chosen, &selected) == 0 && selected) {
+			FT_Select_Charmap(selected, FT_ENCODING_UNICODE);
+			FT_Done_Face(cur);
+			*face_io = selected;
+		}
 	}
 }
 
@@ -333,11 +511,18 @@ static FT_Face get_fallback_face(FontType type) {
 
 	const char *env_fallback = getenv("XSYSTEM35_FONT_FALLBACK");
 	if (env_fallback && env_fallback[0]) {
+		int open_idx = 0;
+		bool check_ttc = (slot == 1 && env_fallback[0] == '/' && !has_gz_suffix(env_fallback));
+		if (check_ttc) {
+			FT_Long cached = ttc_sc_cache_get(env_fallback);
+			if (cached >= 0)
+				open_idx = (int)cached;
+		}
 		FT_Face face = has_gz_suffix(env_fallback)
 			? open_gzipped_face(env_fallback, 0)
-			: open_face(env_fallback, 0);
+			: open_face(env_fallback, open_idx);
 		if (face) {
-			if (env_fallback[0] == '/' && !has_gz_suffix(env_fallback))
+			if (check_ttc && ttc_sc_cache_get(env_fallback) < 0)
 				select_sc_ttc_face(env_fallback, &face);
 			this.fallback_face[type][slot] = face;
 			return face;
@@ -402,10 +587,17 @@ static FT_Face get_fallback_face(FontType type) {
 	const char *const *candidates = (type == FONT_MINCHO) ? mincho_candidates : gothic_candidates;
 	FT_Face non_sc_fallback = NULL;
 	for (int i = 0; candidates[i]; i++) {
-		FT_Face face = open_face(candidates[i], 0);
+		int open_idx = 0;
+		bool check_ttc = (slot == 1 && candidates[i][0] == '/');
+		if (check_ttc) {
+			FT_Long cached = ttc_sc_cache_get(candidates[i]);
+			if (cached >= 0)
+				open_idx = (int)cached;
+		}
+		FT_Face face = open_face(candidates[i], open_idx);
 		if (!face)
 			continue;
-		if (candidates[i][0] == '/')
+		if (check_ttc && ttc_sc_cache_get(candidates[i]) < 0)
 			select_sc_ttc_face(candidates[i], &face);
 		// Prefer a candidate containing Simplified Chinese glyphs (e.g. U+8FD9 "这"),
 		// while keeping the first valid face as a fallback for Latin/European/other scripts.
@@ -465,7 +657,17 @@ static bool font_select(FontSpec spec, Font *font) {
 	if (!this.face[spec.type]) {
 		this.face[spec.type] = open_face(this.name[spec.type], this.index[spec.type]);
 		this.face_is_fallback[spec.type] = false;
+		this.face_is_user[spec.type] = false;
 		this.face_has_chs[spec.type] = 0;
+		if (user_font_name[spec.type] && this.name[spec.type] &&
+		    !strcmp(this.name[spec.type], user_font_name[spec.type])) {
+			if (this.face[spec.type]) {
+				this.face_is_user[spec.type] = true;
+				__atomic_store_n(&user_font_loaded, true, __ATOMIC_RELEASE);
+			} else {
+				__atomic_store_n(&user_font_failed, true, __ATOMIC_RELEASE);
+			}
+		}
 		if (!this.face[spec.type]) {
 			const char *fallback_name = spec.type == FONT_MINCHO ? DEFAULT_MINCHO_TTF : DEFAULT_GOTHIC_TTF;
 			FT_Face fallback = get_fallback_face(spec.type);
@@ -481,11 +683,11 @@ static bool font_select(FontSpec spec, Font *font) {
 		}
 	}
 	FT_Face face = this.face[spec.type];
-	// GBK always denotes Simplified Chinese, so replace an incomplete primary
-	// face with the SC fallback font. UTF-8 is encoding-only (used by Japanese,
-	// Latin, and Chinese games alike), so preserve the configured primary face
-	// here and fall back per-glyph in get_glyph().
-	if (this.encoding == GBK || chs_tbl_is_loaded()) {
+	// GBK always denotes Simplified Chinese, so replace an incomplete default
+	// primary face with the SC fallback font. Keep an explicitly selected user
+	// override as primary so its covered glyphs render directly and only missing
+	// codepoints fall back per-glyph in get_glyph().
+	if (!this.face_is_user[spec.type] && (this.encoding == GBK || chs_tbl_is_loaded())) {
 		if (this.face_has_chs[spec.type] == 0)
 			this.face_has_chs[spec.type] = FT_Get_Char_Index(face, 0x8fd9) != 0 ? 1 : -1;
 		if (this.face_has_chs[spec.type] < 0) {
@@ -498,8 +700,23 @@ static bool font_select(FontSpec spec, Font *font) {
 	if (!set_face_size(face, spec, this.name[spec.type]))
 		return false;
 	font->face = face;
-	font->ascent = FT_CEIL(face->size->metrics.ascender);
-	font->height = font->ascent - FT_FLOOR(face->size->metrics.descender);
+	int ascent = FT_CEIL(face->size->metrics.ascender);
+	int descent = -FT_FLOOR(face->size->metrics.descender);
+	if (this.face_is_user[spec.type]) {
+		// Reserve vertical headroom for the fallback face too so taller CJK
+		// fallback glyphs are not clipped when a low-ascent user font is active.
+		FT_Face fb = get_fallback_face(spec.type);
+		if (fb && fb != face && set_face_size(fb, spec, "fallback")) {
+			int fb_ascent = FT_CEIL(fb->size->metrics.ascender);
+			int fb_descent = -FT_FLOOR(fb->size->metrics.descender);
+			if (fb_ascent > ascent)
+				ascent = fb_ascent;
+			if (fb_descent > descent)
+				descent = fb_descent;
+		}
+	}
+	font->ascent = ascent;
+	font->height = ascent + descent;
 	return true;
 }
 
@@ -777,6 +994,7 @@ static void clear_primary_face(FontType type) {
 	}
 	this.face[type] = NULL;
 	this.face_is_fallback[type] = false;
+	this.face_is_user[type] = false;
 	this.face_has_chs[type] = 0;
 }
 
@@ -796,6 +1014,27 @@ void font_fini(void) {
 		gz_font_cache[i].data = NULL;
 		gz_font_cache[i].size = 0;
 	}
+#if defined(_WIN32) || defined(__ANDROID__)
+	for (int i = 0; i < RW_FONT_CACHE_MAX; i++) {
+		free(rw_font_cache[i].key);
+		free(rw_font_cache[i].data);
+		rw_font_cache[i].key = NULL;
+		rw_font_cache[i].data = NULL;
+		rw_font_cache[i].size = 0;
+	}
+#endif
+	for (int i = 0; i < TTC_SC_CACHE_MAX; i++) {
+		free(ttc_sc_cache[i].path);
+		ttc_sc_cache[i].path = NULL;
+		ttc_sc_cache[i].sc_index = 0;
+	}
+	for (int i = 0; i < FONTTYPEMAX; i++) {
+		free(user_font_name[i]);
+		user_font_name[i] = NULL;
+	}
+	__atomic_store_n(&user_font_requested, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&user_font_loaded, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&user_font_failed, false, __ATOMIC_RELEASE);
 	memset(&this, 0, sizeof(this));
 	this.encoding = SHIFT_JIS;
 }

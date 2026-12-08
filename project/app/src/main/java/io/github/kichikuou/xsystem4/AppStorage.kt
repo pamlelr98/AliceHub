@@ -5,6 +5,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -15,6 +16,7 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.OutputStream
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
@@ -25,6 +27,7 @@ import java.util.Locale
 import java.util.UUID
 
 object AppStorage {
+    const val NOMEDIA = ".nomedia"
     private const val GAMES = "games"
     private const val SAVES = "saves"
     private const val SAVE_BACKUPS = "save_backups"
@@ -122,9 +125,93 @@ object AppStorage {
     }
 
     fun privateGameNamesForInstall(context: Context, destination: File): Set<String> {
-        if (destination.canonicalFile != publicGamesRoot(context)?.canonicalFile) return emptySet()
-        return gameRoots(context).filter { it.canonicalFile != destination.canonicalFile }
-            .flatMap { it.list().orEmpty().asList() }.mapTo(mutableSetOf()) { gameDirectoryKey(it) }
+        val reserved = LinkedGameStorage.reservedSaveDirKeys(context).toMutableSet()
+        if (destination.canonicalFile != publicGamesRoot(context)?.canonicalFile) return reserved
+        gameRoots(context).filter { it.canonicalFile != destination.canonicalFile }
+            .flatMap { it.list().orEmpty().asList() }
+            .filterNot { it.startsWith(".") }
+            .mapTo(reserved) { gameDirectoryKey(it) }
+        return reserved
+    }
+
+    @JvmOverloads
+    fun noMediaScanPath(directory: File, sdkInt: Int = Build.VERSION.SDK_INT): String =
+        if (sdkInt >= Build.VERSION_CODES.Q) directory.absolutePath else File(directory, NOMEDIA).absolutePath
+
+    /**
+     * Ensures a `.nomedia` marker exists inside [directory] so Android MediaStore / Gallery
+     * skips indexing game resources under this directory. Returns `true` if a new `.nomedia`
+     * file was created.
+     */
+    @JvmOverloads
+    fun ensureNoMedia(directory: File, context: Context? = null): Boolean {
+        if (!directory.isDirectory) return false
+        val nomedia = File(directory, NOMEDIA)
+        if (exists(nomedia)) return false
+        val created = try {
+            Files.createFile(nomedia.toPath())
+            true
+        } catch (_: FileAlreadyExistsException) {
+            false
+        } catch (e: IOException) {
+            Log.w("AppStorage", "Could not create $nomedia", e)
+            false
+        } catch (e: SecurityException) {
+            Log.w("AppStorage", "Could not create $nomedia", e)
+            false
+        }
+        if (created && context != null) {
+            try {
+                MediaScannerConnection.scanFile(
+                    context.applicationContext ?: context,
+                    arrayOf(noMediaScanPath(directory)),
+                    null,
+                    null
+                )
+            } catch (_: Throwable) {
+            }
+        }
+        return created
+    }
+
+    /**
+     * Ensures `.nomedia` markers exist in the active shared public root (`AliceHub/`) and its
+     * `games/` directory when public storage is enabled, granted, and mounted writable.
+     */
+    fun ensureNoMediaForPublicStorage(context: Context) {
+        val shared = publicRoot(context) ?: return
+        if (shared.isDirectory && shared.canWrite()) {
+            ensureNoMedia(shared, context)
+        }
+        val games = File(shared, GAMES)
+        if (games.isDirectory && games.canWrite()) {
+            ensureNoMedia(games, context)
+        }
+    }
+
+    /**
+     * Ensures a `.nomedia` marker exists inside an installed game directory on external/shared
+     * storage. Skips internal app-private storage under [Context.getFilesDir] (not scanned by
+     * MediaStore), app-external `Pictures` screenshot directories, and read-only volumes.
+     */
+    fun ensureNoMediaForGameDirectory(context: Context, gameDir: File): Boolean {
+        if (!gameDir.isDirectory) return false
+        if (exists(File(gameDir, NOMEDIA))) return false
+        val gamePath = runCatching { gameDir.canonicalPath }.getOrNull() ?: return false
+        val excludedRoots = ArrayList<String>(4)
+        runCatching { context.filesDir.canonicalPath }.getOrNull()?.let { excludedRoots.add(it) }
+        // Derive Pictures path from getExternalFilesDirs(null) instead of calling
+        // getExternalFilesDirs(DIRECTORY_PICTURES), which creates an empty Pictures/ folder on disk.
+        context.getExternalFilesDirs(null)?.filterNotNull()?.forEach { root ->
+            runCatching { File(root, Environment.DIRECTORY_PICTURES).canonicalPath }
+                .getOrNull()?.let { excludedRoots.add(it) }
+        }
+        if (excludedRoots.any { root -> gamePath == root || gamePath.startsWith(root + File.separator) }) {
+            return false
+        }
+        val state = runCatching { Environment.getExternalStorageState(gameDir) }.getOrNull()
+        if (state == Environment.MEDIA_MOUNTED_READ_ONLY) return false
+        return ensureNoMedia(gameDir, context)
     }
 
     fun gameDirectoryKey(name: String): String = name.lowercase(Locale.ROOT)
@@ -174,6 +261,81 @@ object AppStorage {
         val resolved = saveDir(context, saveName).toPath()
         return if (suffix.nameCount == 1) resolved.toString()
         else resolved.resolve(suffix.subpath(1, suffix.nameCount)).toString()
+    }
+
+    private data class CleanPreparationCache(
+        val rootPath: String,
+        val layout: String,
+        val privateSavesMtime: Long,
+        val privateBackupsMtime: Long,
+        val privateSavesCount: Int,
+        val privateBackupsCount: Int,
+        val hasRetainedConflicts: Boolean
+    )
+
+    @Volatile
+    private var cleanPreparationCache: CleanPreparationCache? = null
+
+    fun invalidateStoragePreparationCache() {
+        cleanPreparationCache = null
+    }
+
+    /**
+     * Cheap in-memory prefs check (no filesystem walks/hashing) indicating whether the current
+     * public storage root has already been prepared at least once.
+     */
+    internal fun isPublicRootPreparedInPrefs(context: Context, root: File): Boolean {
+        val paths = context.getSharedPreferences(PATH_PREFS, Context.MODE_PRIVATE)
+        val preparedRoot = paths.getString(MIGRATION_ROOT_KEY, null) ?: paths.getString("completed_root", null)
+        return preparedRoot == root.absolutePath &&
+            paths.getString(MIGRATION_STAGING_KEY, null) == paths.getString(MIGRATION_ATTEMPTED_STAGING_KEY, null)
+    }
+
+    /**
+     * Background-safe check for [LauncherActivity.onResume]: caches clean status per storage root
+     * and private directory state so repeated resumes avoid redundant recursive hashing.
+     */
+    internal fun checkPublicStoragePreparationCached(context: Context): Boolean {
+        val root = publicRoot(context) ?: run {
+            cleanPreparationCache = null
+            return false
+        }
+        val savesDir = File(context.filesDir, SAVES)
+        val backupsDir = File(context.filesDir, SAVE_BACKUPS)
+        val savesMtime = if (savesDir.isDirectory) savesDir.lastModified() else -1L
+        val backupsMtime = if (backupsDir.isDirectory) backupsDir.lastModified() else -1L
+        val savesCount = if (savesDir.isDirectory) savesDir.list()?.size ?: -1 else 0
+        val backupsCount = if (backupsDir.isDirectory) backupsDir.list()?.size ?: -1 else 0
+        val layout = publicLayout(root)
+        val cached = cleanPreparationCache
+        if (cached != null &&
+            !cached.hasRetainedConflicts &&
+            cached.rootPath == root.absolutePath &&
+            cached.layout == layout &&
+            cached.privateSavesMtime == savesMtime &&
+            cached.privateBackupsMtime == backupsMtime &&
+            cached.privateSavesCount == savesCount &&
+            cached.privateBackupsCount == backupsCount
+        ) {
+            return false
+        }
+        val needed = needsPublicStoragePreparation(context, retry = false)
+        if (!needed) {
+            val paths = context.getSharedPreferences(PATH_PREFS, Context.MODE_PRIVATE)
+            val hasRetained = paths.getStringSet(MIGRATION_RETAINED_KEY, emptySet()).orEmpty().isNotEmpty()
+            cleanPreparationCache = CleanPreparationCache(
+                rootPath = root.absolutePath,
+                layout = layout,
+                privateSavesMtime = savesMtime,
+                privateBackupsMtime = backupsMtime,
+                privateSavesCount = savesCount,
+                privateBackupsCount = backupsCount,
+                hasRetainedConflicts = hasRetained
+            )
+        } else {
+            cleanPreparationCache = null
+        }
+        return needed
     }
 
     @JvmOverloads
@@ -273,6 +435,7 @@ object AppStorage {
 
     @Synchronized
     fun preparePublicStorage(context: Context, retry: Boolean, onProgress: (MigrationProgress) -> Unit): Boolean {
+        invalidateStoragePreparationCache()
         val shared = publicRoot(context) ?: return true
         val games = File(shared, GAMES)
         val backup = File(shared, SAVE_BACKUPS)
@@ -283,6 +446,12 @@ object AppStorage {
             paths.getString(MIGRATION_ATTEMPTED_STAGING_KEY, null) == paths.getString(MIGRATION_STAGING_KEY, null)
         ) paths.getStringSet(MIGRATION_RETAINED_KEY, emptySet()).orEmpty() else emptySet()
         var complete = (games.isDirectory || games.mkdirs()) && games.canWrite()
+        if (shared.isDirectory && shared.canWrite()) {
+            ensureNoMedia(shared, context)
+        }
+        if (games.isDirectory && games.canWrite()) {
+            ensureNoMedia(games, context)
+        }
         val retained = mutableSetOf<String>()
         fun recordAttempt(): Boolean {
             val saved = paths.edit().putString(MIGRATION_ROOT_KEY, shared.absolutePath)

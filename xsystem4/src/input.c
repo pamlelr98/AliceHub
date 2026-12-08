@@ -21,6 +21,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include <SDL.h>
 #ifdef __ANDROID__
 #include <jni.h>
@@ -3197,6 +3200,25 @@ static void on_app_will_enter_background(bool *returned_foreground)
 	}
 }
 
+static void on_app_did_enter_background(void)
+{
+#ifdef __ANDROID__
+	/*
+	 * SDL2's Android_PumpEvents_Blocking() requires two SDL_PumpEvents() calls
+	 * once SDL_APP_DIDENTERBACKGROUND has been removed from the queue: the first
+	 * flips isPausing -> isPaused, and the second runs android_egl_context_backup()
+	 * (setting backup_done=1 before onNativeSurfaceDestroyed()'s 500ms timeout),
+	 * pauses SDL audio devices, and blocks on Android_ResumeSem.
+	 */
+	if (SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT,
+	                   SDL_APP_DIDENTERBACKGROUND,
+	                   SDL_APP_DIDENTERBACKGROUND) == 0) {
+		SDL_PumpEvents();
+		SDL_PumpEvents();
+	}
+#endif
+}
+
 static void on_app_did_enter_foreground(bool *returned_foreground)
 {
 	if (returned_foreground)
@@ -3503,14 +3525,29 @@ void handle_window_events(void)
 		case SDL_WINDOWEVENT:
 			handle_window_event(&e, &did_swap, &returned_foreground);
 			break;
+		case SDL_APP_LOWMEMORY:
+			if (SDL_GL_GetCurrentContext()) {
+				PE_FlushCGCache();
+				parts_flat_evict_idle_all();
+			}
+			break;
 		case SDL_RENDER_DEVICE_RESET:
+			gfx_request_gl_reset_check();
 			on_render_device_reset(&did_swap);
 			break;
 		case SDL_RENDER_TARGETS_RESET:
+			gfx_request_gl_reset_check();
 			gfx_trace_resume("targets_reset");
 			break;
 		case SDL_APP_WILLENTERBACKGROUND:
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+			if (SDL_GL_GetCurrentContext())
+				parts_flat_evict_idle_all();
+#endif
 			on_app_will_enter_background(&returned_foreground);
+			break;
+		case SDL_APP_DIDENTERBACKGROUND:
+			on_app_did_enter_background();
 			break;
 		case SDL_APP_DIDENTERFOREGROUND:
 			on_app_did_enter_foreground(&returned_foreground);
@@ -3599,16 +3636,28 @@ void handle_events(void)
 			handle_window_event(&e, &did_swap, &returned_foreground);
 			break;
 		case SDL_APP_LOWMEMORY:
-			PE_FlushCGCache();
+			if (SDL_GL_GetCurrentContext()) {
+				PE_FlushCGCache();
+				parts_flat_evict_idle_all();
+			}
 			break;
 		case SDL_RENDER_DEVICE_RESET:
+			gfx_request_gl_reset_check();
 			on_render_device_reset(&did_swap);
 			break;
 		case SDL_RENDER_TARGETS_RESET:
+			gfx_request_gl_reset_check();
 			gfx_trace_resume("targets_reset");
 			break;
 		case SDL_APP_WILLENTERBACKGROUND:
+#if defined(__ANDROID__) || defined(ALICEHUB_IOS) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+			if (SDL_GL_GetCurrentContext())
+				parts_flat_evict_idle_all();
+#endif
 			on_app_will_enter_background(&returned_foreground);
+			break;
+		case SDL_APP_DIDENTERBACKGROUND:
+			on_app_did_enter_background();
 			break;
 		case SDL_APP_DIDENTERFOREGROUND:
 			on_app_did_enter_foreground(&returned_foreground);

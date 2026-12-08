@@ -26,6 +26,7 @@
 #include "system4.h"
 #include "system4/file.h"
 #include "system4/instructions.h"
+#include "system4/little_endian.h"
 #include "system4/savefile.h"
 #include "system4/string.h"
 #include "system4/utfsjis.h"
@@ -982,15 +983,25 @@ static void save_call_stack_to_rsave(struct rsave *rs)
 	for (int i = 0; i < call_stack_ptr; i++) {
 		struct function_call *call = &call_stack[i];
 		struct ain_function *func = &ain->functions[call->fno];
-		if (call->struct_page >= 0 || (call->has_struct_page && func->struct_type >= 0)) {
+		/* Native Windows Sys42/Sys43 VM (< v14) crashes with "構造体ページ【-1】の取得に失敗しました"
+		 * if any RSAVE_METHOD_CALL frame pushes a negative struct_ptr onto struct_page_stack.
+		 * For RSM v14+, preserve genuine null-this method/lambda barriers as RSAVE_METHOD_CALL(-1). */
+		if (call->struct_page >= 0) {
 			rs->call_frames[i + 1].type = RSAVE_METHOD_CALL;
-		} else if (!strcmp(func->name, "main")) {
+			rs->call_frames[i + 1].struct_ptr = call->struct_page;
+		} else if (func->name && !strcmp(func->name, "main")) {
 			rs->call_frames[i + 1].type = RSAVE_ENTRY_POINT;
+			rs->call_frames[i + 1].struct_ptr = -1;
+		} else if (rs->version >= 14 && call->has_struct_page
+				&& (func->struct_type >= 0 || func->is_lambda
+					|| (ain->alloc >= 0 && call->fno == ain->alloc))) {
+			rs->call_frames[i + 1].type = RSAVE_METHOD_CALL;
+			rs->call_frames[i + 1].struct_ptr = -1;
 		} else {
 			rs->call_frames[i + 1].type = RSAVE_FUNCTION_CALL;
+			rs->call_frames[i + 1].struct_ptr = -1;
 		}
 		rs->call_frames[i + 1].local_ptr = call->page_slot;
-		rs->call_frames[i + 1].struct_ptr = call->struct_page;
 		if (i > 0 && prev_func) {
 			rs->return_records[i].return_addr = call->return_address;
 			rs->return_records[i].local_addr = call->return_address - prev_func->address;
@@ -1012,12 +1023,24 @@ static void save_call_stack_to_rsave(struct rsave *rs)
 
 static void save_stack_to_rsave(struct rsave *rs)
 {
-	rs->stack_size = stack_ptr;
+	struct vm_native_dg_cursor cursors[128];
+	int nr_cursors = 0;
+	if (rs->version < 14 && ain && ain->nr_delegates > 0)
+		nr_cursors = vm_delegate_collect_native_cursors(cursors,
+			(int)(sizeof(cursors) / sizeof(cursors[0])));
 
-	rs->stack = xcalloc(rs->stack_size, sizeof(int32_t));
-	for (int i = 0; i < rs->stack_size; i++) {
-		rs->stack[i] = stack[i].i;
+	rs->stack_size = stack_ptr + nr_cursors;
+	rs->stack = xcalloc(rs->stack_size > 0 ? (size_t)rs->stack_size : 1, sizeof(int32_t));
+	int out_i = 0;
+	int cur_i = 0;
+	for (int i = 0; i < stack_ptr; i++) {
+		rs->stack[out_i++] = stack[i].i;
+		if (cur_i < nr_cursors && cursors[cur_i].dg_sp == i) {
+			rs->stack[out_i++] = cursors[cur_i].cursor;
+			cur_i++;
+		}
 	}
+	rs->stack_size = out_i;
 }
 
 static void save_func_names_to_rsave(struct rsave *rs)
@@ -1841,6 +1864,47 @@ static void load_json_call_stack(cJSON *json)
 	}
 }
 
+/* Inspect the caller's bytecode call site ending at return_address for AIN < v11:
+ *  -1: CALLFUNC (explicitly inherits caller's `this`)
+ *   1: CALLMETHOD / THISCALLMETHOD_NOPARAM / SH_STRUCTREF*_CALLMETHOD_NO_PARAM (explicit receiver)
+ *   0: unknown / other call site
+ */
+static int inspect_rsave_call_site(int32_t caller_fno, int32_t return_address, int32_t callee_fno)
+{
+	if (!ain || !ain->code || ain->version >= 11)
+		return 0;
+	if (caller_fno < 0 || caller_fno >= ain->nr_functions)
+		return 0;
+	if (return_address <= 0 || (size_t)return_address > ain->code_size)
+		return 0;
+	size_t caller_addr = ain->functions[caller_fno].address;
+	size_t ret = (size_t)return_address;
+	if (ret <= caller_addr)
+		return 0;
+
+	if (ret >= caller_addr + 6) {
+		int16_t op6 = get_opcode(ret - 6);
+		int32_t arg = LittleEndian_getDW(ain->code, ret - 4);
+		if (arg == callee_fno) {
+			if (op6 == CALLFUNC)
+				return -1;
+			if (op6 == CALLMETHOD || op6 == THISCALLMETHOD_NOPARAM)
+				return 1;
+		}
+	}
+	if (ret >= caller_addr + 10) {
+		if (get_opcode(ret - 10) == SH_STRUCTREF_CALLMETHOD_NO_PARAM
+				&& LittleEndian_getDW(ain->code, ret - 4) == callee_fno)
+			return 1;
+	}
+	if (ret >= caller_addr + 14) {
+		if (get_opcode(ret - 14) == SH_STRUCTREF2_CALLMETHOD_NO_PARAM
+				&& LittleEndian_getDW(ain->code, ret - 4) == callee_fno)
+			return 1;
+	}
+	return 0;
+}
+
 static void load_rsave_call_stack(struct rsave *save)
 {
 	call_stack_ptr = 0;
@@ -1879,9 +1943,28 @@ static void load_rsave_call_stack(struct rsave *save)
 				VM_ERROR("Failed to load VM image: function '%s' not found", display_sjis0(cfunc));
 			if (ain->functions[fno].crc != rr->crc)
 				VM_ERROR("Failed to load VM image: CRC mismatch for function '%s'", display_sjis0(cfunc));
-			int32_t struct_page = save->call_frames[i].struct_ptr;
-			bool has_struct_page = save->call_frames[i].type != RSAVE_FUNCTION_CALL
-				|| infer_frame_has_struct_page(fno, struct_page);
+			int32_t struct_page = save->call_frames[i].struct_ptr >= 0
+				? save->call_frames[i].struct_ptr : -1;
+			bool is_method_or_lambda = (ain->functions[fno].struct_type >= 0)
+				|| ain->functions[fno].is_lambda;
+			int call_site = (save->version < 14 && struct_page < 0 && call_stack_ptr > 0)
+				? inspect_rsave_call_site(call_stack[call_stack_ptr - 1].fno, return_address, fno)
+				: 0;
+			/* Preserve genuine null-this barriers for struct methods and lambdas while
+			 * stripping legacy xsystem4 misclassifications (RSAVE_METHOD_CALL with
+			 * struct_ptr == -1 on free functions) and preserving CALLFUNC receiver
+			 * inheritance. For RSM < v14, save_call_stack_to_rsave and PC export repair
+			 * cannot emit RSAVE_METHOD_CALL(-1) because Windows Sys42/Sys43 rejects
+			 * negative struct_page_stack entries, so inspect the caller's call site to
+			 * distinguish explicit method calls (null receiver) from CALLFUNC helpers. */
+			bool explicit_null_method = is_method_or_lambda && (
+				(save->call_frames[i].type == RSAVE_METHOD_CALL && call_site != -1)
+				|| (save->version < 14 && call_site == 1));
+			bool has_struct_page = (struct_page >= 0)
+				|| (save->call_frames[i].type == RSAVE_ENTRY_POINT)
+				|| (fno == ain->main)
+				|| (ain->alloc >= 0 && fno == ain->alloc)
+				|| explicit_null_method;
 			call_stack[call_stack_ptr++] = (struct function_call) {
 				.fno             = fno,
 				.call_address    = return_address,
@@ -2003,22 +2086,11 @@ static void record_resumed_dg_call_frames(const struct rsave *save)
 {
 	if (save->version >= 14 || ain->nr_delegates <= 0 || call_stack_ptr < 2)
 		return;
-	int dg_width = instruction_width(DG_CALL);
-	if (dg_width <= 0)
+	int top_fno = call_stack[call_stack_ptr - 1].fno;
+	int32_t top_pause_ip = (int32_t)ain->functions[top_fno].address + save->ip.local_addr;
+	if (top_pause_ip < 0 || (uint32_t)top_pause_ip > ain->code_size)
 		return;
-	for (int i = 0; i < call_stack_ptr - 1; i++) {
-		uint32_t ret = call_stack[i + 1].return_address;
-		uint32_t caller_addr = ain->functions[call_stack[i].fno].address;
-		if (ret >= (uint32_t)dg_width && ret <= ain->code_size
-				&& ret - (uint32_t)dg_width >= caller_addr
-				&& get_opcode(ret - (uint32_t)dg_width) == DG_CALL) {
-			int callee_obj = call_stack[i + 1].has_struct_page
-				? call_stack[i + 1].struct_page : -1;
-			vm_delegate_record_resumed_frame(
-				i + 1, ret - (uint32_t)dg_width,
-				call_stack[i + 1].fno, callee_obj);
-		}
-	}
+	vm_delegate_analyze_resumed_frames((uint32_t)top_pause_ip);
 }
 
 static enum savefile_error load_rsave_image(const char *key, const char *path)

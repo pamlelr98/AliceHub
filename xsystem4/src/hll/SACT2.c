@@ -320,6 +320,9 @@ int sact_Effect(int type, int time, possibly_unused int key)
 
 	uint32_t t = (uint32_t)vm_time() - start;
 	while (t < (uint32_t)time && !vm_reset_requested()) {
+#ifdef __ANDROID__
+		gfx_android_pump_lifecycle();
+#endif
 		effect_update((float)t / (float)time);
 		uint32_t t2 = (uint32_t)vm_time() - start;
 		if (t2 < t + 16) {
@@ -357,6 +360,9 @@ void sact_QuakeScreen(int amp_x, int amp_y, int time, int key)
 	uint32_t start = (uint32_t)vm_time();
 	uint32_t t = 0;
 	while (t < (uint32_t)time && !vm_reset_requested()) {
+#ifdef __ANDROID__
+		gfx_android_pump_lifecycle();
+#endif
 		float rate = 1.0f - ((float)t / (float)time);
 		int delta_x = ax ? (int)((rand() % ax - ax/2) * rate) : 0;
 		int delta_y = ay ? (int)((rand() % ay - ay/2) * rate) : 0;
@@ -443,9 +449,7 @@ int sact_SP_SetCGFromFile(int sp_no, struct string *filename)
 	if (!filename) return 0;
 	struct sact_sprite *sp = sact_get_sprite(sp_no);
 	if (!sp) return 0;
-	char *path = gamedir_path_icase(filename->text);
-	if (!path)
-		path = gamedir_path(filename->text);
+	char *path = gamedir_path(filename->text);
 	int r = sprite_set_cg_from_file(sp, path);
 	free(path);
 	return r;
@@ -1023,9 +1027,7 @@ static int sact_Sound_PrepareFromFile(int ch, struct string *filename)
 {
 	if (!filename || !filename->size)
 		return 0;
-	char *path = gamedir_path_icase(filename->text);
-	if (!path)
-		path = gamedir_path(filename->text);
+	char *path = gamedir_path(filename->text);
 	int r = wav_prepare_from_file(ch, path);
 	free(path);
 	return r;

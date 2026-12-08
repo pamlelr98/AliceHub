@@ -56,7 +56,7 @@ cmake --build "$BUILD" --target macos_app --parallel "${JOBS:-4}"
 APP="$BUILD/AliceHub.app"
 plutil -lint "$APP/Contents/Info.plist"
 : > "$BUILD/dylib-dependencies.txt"
-for name in AliceHub xsystem4 xsystem35 system3; do
+for name in AliceHub AliceHubClassic xsystem4 xsystem35 system3; do
   executable="$APP/Contents/MacOS/$name"
   test -x "$executable"
   [[ "$(lipo -archs "$executable")" == arm64 ]] || { echo "Not arm64: $name" >&2; exit 1; }

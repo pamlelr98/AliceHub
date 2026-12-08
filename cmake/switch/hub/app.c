@@ -6,6 +6,9 @@
 #include "update_screen.h"
 #include "../picker_art.h"
 #include "../picker_renderer.h"
+#ifdef ALICEHUB_MACOS
+#include "../../macos/bridge.h"
+#endif
 
 #include <curl/curl.h>
 #include <errno.h>
@@ -215,6 +218,9 @@ static void toggle_fullscreen(HubApp *app)
 
 void hub_app_suspend_for_child(HubApp *app)
 {
+#ifdef ALICEHUB_MACOS
+    if (!app) return;
+#endif
     close_all_controllers(app);
     if (app->picker.window) {
         SDL_HideWindow(app->picker.window);
@@ -224,6 +230,9 @@ void hub_app_suspend_for_child(HubApp *app)
 
 void hub_app_resume_from_child(HubApp *app)
 {
+#ifdef ALICEHUB_MACOS
+    if (!app) return;
+#endif
     if (app->picker.window) {
         SDL_ShowWindow(app->picker.window);
         SDL_RaiseWindow(app->picker.window);
@@ -890,6 +899,10 @@ int main(int argc, char **argv)
 #else
     hub_platform_install_signals();
 #endif
+#ifdef ALICEHUB_MACOS
+    int macos_result = hub_macos_cli(argc, argv);
+    if (macos_result >= 0) return macos_result;
+#endif
     static HubApp app;
     int status = 1;
     if (!picker_open(&app.picker))
@@ -922,6 +935,11 @@ int main(int argc, char **argv)
     } else if (!recovered) {
         hub_toast(&app, "Some interrupted installs could not be recovered.");
     }
+#ifdef ALICEHUB_MACOS
+    if (argc > 1 && !strcmp(argv[1], "--macos-open")) {
+        if (!hub_macos_open_screen(&app, argc, argv)) goto finish;
+    }
+#endif
     if (argc == 2 && !strcmp(argv[1], HUB_RETURN_ARG)) {
         if (!hub_handoff_take(hub_root(), true, &app.returned))
             hub_toast(&app, "Could not read the engine result");

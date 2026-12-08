@@ -67,12 +67,38 @@ if(NOT EXISTS "${SYSTEM3_SOURCE_DIR}/resources/mda")
   message(FATAL_ERROR "System 3 runtime assets not found.")
 endif()
 
+# Native iPad-inspired SwiftUI frontend; retain the existing SDL target.
+find_program(ALICEHUB_XCRUN xcrun REQUIRED)
+execute_process(COMMAND "${ALICEHUB_XCRUN}" --sdk macosx --show-sdk-path
+  RESULT_VARIABLE SWIFT_SDK_RESULT OUTPUT_VARIABLE SWIFT_SDK
+  OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT SWIFT_SDK_RESULT EQUAL 0 OR NOT SWIFT_SDK)
+  message(FATAL_ERROR "Could not locate macOS SDK for SwiftUI")
+endif()
+set(SWIFT_MIN_OS "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+if(NOT SWIFT_MIN_OS)
+  set(SWIFT_MIN_OS 12.0)
+endif()
+set(MAC_NATIVE_SOURCES
+  "${CMAKE_CURRENT_LIST_DIR}/swiftui/MacBridge.swift"
+  "${CMAKE_CURRENT_LIST_DIR}/swiftui/AliceHubMacApp.swift")
+set(MAC_NATIVE_BIN "${CMAKE_BINARY_DIR}/AliceHubNative")
+add_custom_command(OUTPUT "${MAC_NATIVE_BIN}"
+  COMMAND "${ALICEHUB_XCRUN}" --sdk macosx swiftc
+    -swift-version 5 -parse-as-library -O
+    -target "arm64-apple-macos${SWIFT_MIN_OS}" -sdk "${SWIFT_SDK}"
+    ${MAC_NATIVE_SOURCES} -o "${MAC_NATIVE_BIN}"
+  DEPENDS ${MAC_NATIVE_SOURCES}
+  COMMENT "Compiling native macOS SwiftUI launcher" VERBATIM)
+add_custom_target(macos_native_ui DEPENDS "${MAC_NATIVE_BIN}")
+
 configure_file(Info.plist.in "${CMAKE_BINARY_DIR}/AliceHub-Info.plist" @ONLY)
 add_custom_target(macos_app ALL
   COMMAND ${CMAKE_COMMAND} -E make_directory "${MAC_BIN}" "${MAC_RES}/system3/fonts"
     "${MAC_RES}/system3/mda" "${MAC_RES}/xsystem4/shaders" "${MAC_RES}/support"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/AliceHub-Info.plist" "${MAC_APP}/Contents/Info.plist"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:AliceHub>" "${MAC_BIN}/AliceHub"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${MAC_NATIVE_BIN}" "${MAC_BIN}/AliceHub"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:AliceHub>" "${MAC_BIN}/AliceHubClassic"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:xsystem4>" "${MAC_BIN}/xsystem4"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:xsystem35>" "${MAC_BIN}/xsystem35"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:system3>" "${MAC_BIN}/system3"
@@ -80,6 +106,6 @@ add_custom_target(macos_app ALL
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${SYSTEM3_SOURCE_DIR}/resources/mda" "${MAC_RES}/system3/mda"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${REPO_ROOT}/xsystem35/fonts/MTLc3m.ttf" "${MAC_RES}/system3/fonts/MTLc3m.ttf"
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_BINARY_DIR}/system3/licenses" "${MAC_RES}/support/system3"
-  DEPENDS AliceHub xsystem4 xsystem35 system3
+  DEPENDS macos_native_ui AliceHub xsystem4 xsystem35 system3
   COMMENT "Staging the local macOS developer application"
   VERBATIM)

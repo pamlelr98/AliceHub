@@ -454,6 +454,30 @@ static bool catalog_path(const char *name, char path[HUB_PATH_SIZE])
 #endif
 }
 
+#ifdef ALICEHUB_MACOS
+/* Use the existing catalog aliases without modifying game folders. */
+static bool macos_art_regular(const char *path)
+{
+    struct stat st;
+    return !stat(path, &st) && S_ISREG(st.st_mode) &&
+           st.st_size > 0 && st.st_size <= MAX_FILE_BYTES;
+}
+bool picker_art_macos_reference(const char *directory, char path[HUB_PATH_SIZE])
+{
+    static const char *const names[] = {"cover", "thumbnail", "folder", "poster", "banner", "icon"};
+    static const char *const exts[] = {"png", "jpg", "jpeg"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i)
+        for (size_t j = 0; j < sizeof(exts) / sizeof(*exts); ++j) {
+            int n = snprintf(path, HUB_PATH_SIZE, "%s/%s.%s", directory, names[i], exts[j]);
+            if (n >= 0 && n < HUB_PATH_SIZE && macos_art_regular(path)) return true;
+        }
+    int n = snprintf(path, HUB_PATH_SIZE, "%s/" ONLINE_MARKER ".icon.jpg", directory);
+    if (n >= 0 && n < HUB_PATH_SIZE && macos_art_regular(path)) return true;
+    const char *leaf = strrchr(directory, '/');
+    return catalog_path(leaf ? leaf + 1 : directory, path) && macos_art_regular(path);
+}
+#endif
+
 uint16_t *picker_art_catalog(const char *name, int width, int height)
 {
     char path[HUB_PATH_SIZE];

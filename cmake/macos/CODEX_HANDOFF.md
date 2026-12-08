@@ -8,7 +8,7 @@
 - Upstream: https://github.com/TomorrowX6/AliceHub
 - Feature branch: `feat/macos-arm64`.
 - Target: Apple Silicon MacBook Pro M1 Pro, native arm64 macOS; initial deployment target macOS 12.0 is provisional. No Wine, Android emulator, Rosetta or iOS simulator for the native app.
-- Reuse existing SDL2 desktop launcher and all three engines: `system3`, `xsystem35`, `xsystem4`. Preserve library/import, MOD, save manager, runtime menu, controls and existing online functionality where supported. Do not rewrite the launcher in SwiftUI merely to make it native.
+- User-approved update: use the iPad-inspired SwiftUI launcher on macOS, retaining the existing C/SDL2 backend, the classic launcher and all three engines: `system3`, `xsystem35`, `xsystem4`. Preserve library/import, MOD, save manager, runtime menu, controls and existing online functionality. See `NATIVE_UI.md`.
 - Highest-priority real game: Rance X (System 4), including user's Vietnamese-localized copy. Use only legally obtained game files and copies, never commit game assets, saves, credentials or logs containing private paths.
 - Build locally with Xcode CLI and Homebrew; do not use GitHub Actions (user has exhausted their allowance). Do not enable workflows or change workflow files to trigger CI. Do not push to main, force-push, reset a dirty tree or discard user edits. Make small reviewable local commits; only push the feature branch when requested/authorized.
 - Read any existing AGENTS.md and repository conventions before editing. Keep Linux/Android/iOS/Switch behavior intact.
@@ -82,7 +82,7 @@ Do not select --ours/--theirs for whole files. Read stage 1/2/3 versions and ori
 `ALICEHUB_LINUX` currently acts as a shared desktop compatibility flag; `ALICEHUB_MACOS` selects the Darwin-specific behavior. Never define `__linux__` on Darwin. Avoid a large cross-platform macro rename until working builds exist.
 
 Expected local artifacts:
-- build-macos/AliceHub.app/Contents/MacOS/{AliceHub,xsystem4,xsystem35,system3}
+- build-macos/AliceHub.app/Contents/MacOS/{AliceHub,AliceHubClassic,xsystem4,xsystem35,system3}
 - build-macos/AliceHub.app/Contents/Resources/alicehub/{artwork,fonts,soundfonts,xsystem4/shaders,system3/mda,support,...}
 - build-macos/dylib-dependencies.txt
 - build-macos/AliceHub-macOS-arm64-dev.dmg (optional; NOT self-contained)
@@ -129,7 +129,7 @@ Start with a disposable library, not the user's real saves. After first build:
 ```bash
 APP="$PWD/build-macos/AliceHub.app"
 plutil -lint "$APP/Contents/Info.plist"
-for name in AliceHub xsystem4 xsystem35 system3; do
+for name in AliceHub AliceHubClassic xsystem4 xsystem35 system3; do
   file "$APP/Contents/MacOS/$name"
   lipo -archs "$APP/Contents/MacOS/$name"
   otool -L "$APP/Contents/MacOS/$name"
@@ -179,7 +179,7 @@ This package can still reference /opt/homebrew and is not redistributable as-is.
 ## 9. Acceptance criteria / deliverable
 
 - [ ] Feature integrates current origin/main with previous port work preserved and no unresolved conflicts.
-- [ ] Local configure/build succeeds for all four arm64 executables; report actual macOS/SDK versions.
+- [ ] Local configure/build succeeds for all five arm64 executables; report actual macOS/SDK versions.
 - [ ] Bundle has all runtime resources and valid signature; launches from terminal and Finder.
 - [ ] Game library import, child start/quit, controls, audio, render, and save/load work on disposable library.
 - [ ] Rance X with Vietnamese text/font verified (or report exact missing game data/blocker).
@@ -188,4 +188,4 @@ This package can still reference /opt/homebrew and is not redistributable as-is.
 - [ ] Developer DMG tested; portable DMG separate milestone, no false claim.
 - [ ] Update this handoff with test commands, actual results, unresolved bugs, changed files and next steps. Keep source commits small and local until push is explicitly authorized.
 
-The required next action is **merge current main into feature, then run the native local build and fix concrete errors**, not more high-level planning. If blocked, leave the feature in a coherent state, identify exact failing command and error, and give a reproducible next action.
+The required next action is **merge current main into feature, including SwiftUI/bridge changes, then run the native local build and fix concrete errors**, not more planning. The new app.c edit also overlaps upstream. Run `bash scripts/test-macos-ui.sh` after compilation and follow `NATIVE_UI.md` for frontend validation and management migration. If blocked, leave the feature in a coherent state, identify exact failing command and error, and give a reproducible next action.

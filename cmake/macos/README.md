@@ -1,6 +1,6 @@
 # AliceHub for Apple Silicon (experimental)
 
-This is a source-level port, not a verified release. It shares the existing SDL2 desktop launcher and all three engines. System 4 uses Apple's deprecated OpenGL 4.1 core context initially, not ANGLE/Metal. No GitHub Actions are needed.
+This is a source-level port, not a verified release. Its default launcher is a native SwiftUI adaptation of the iPad interface. It reuses the desktop SDL2 backend and all three engines; the original launcher is also bundled as AliceHubClassic. System 4 uses Apple's deprecated OpenGL 4.1 core context initially, not ANGLE/Metal. No GitHub Actions are needed.
 
 ## Build locally
 
@@ -11,7 +11,7 @@ brew install cmake ninja pkgconf python bison flex sdl2 sdl2_mixer freetype libp
 bash scripts/build-macos.sh
 ```
 
-Run with `open build-macos/AliceHub.app`. For a developer-only DMG use `bash scripts/build-macos.sh --dmg`. The initial package depends on Homebrew libraries; ad-hoc signing is not notarization. Do not redistribute as a standalone release. The build writes the dependency audit to `build-macos/dylib-dependencies.txt`.
+Run with `open build-macos/AliceHub.app`. The native library, search, favorites, engine filters, theme and game detail are implemented. Classic SDL2 screens handle import, online catalog, save management and MOD actions for now. Close the classic window to return. Run `bash scripts/test-macos-ui.sh` after building. See [NATIVE_UI.md](NATIVE_UI.md). For a developer-only DMG use `bash scripts/build-macos.sh --dmg`. The initial package depends on Homebrew libraries; ad-hoc signing is not notarization. Do not redistribute as a standalone release. The build writes the dependency audit to `build-macos/dylib-dependencies.txt`.
 
 ## First smoke test
 

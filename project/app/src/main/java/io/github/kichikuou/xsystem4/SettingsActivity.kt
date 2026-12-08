@@ -104,6 +104,16 @@ class SettingsActivity : ThemedActivity() {
         super.onCreate(savedInstanceState)
         pendingLinkAfterStoragePermission = savedInstanceState?.getBoolean(STATE_PENDING_LINK_PERMISSION) == true
         setContentView(R.layout.activity_settings)
+        if (BuildConfig.DEBUG) {
+            val row = findViewById<View>(R.id.row_settings_linked_paths)
+            (row.parent as? android.widget.LinearLayout)?.let { parent ->
+                val button = Button(this).apply {
+                    text = "Cloud Save · LAN test"
+                    setOnClickListener { LanSaveTestActivity.open(this@SettingsActivity) }
+                }
+                parent.addView(button, parent.indexOfChild(row) + 1)
+            }
+        }
         actionBar?.setDisplayHomeAsUpEnabled(true)
 
         findViewById<View>(R.id.settings_appearance_card).clipToOutline = true

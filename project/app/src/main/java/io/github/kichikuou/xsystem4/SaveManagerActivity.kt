@@ -1181,6 +1181,13 @@ class SaveManagerActivity : ThemedActivity(), GameAccentHost {
         listView.addHeaderView(
             layoutInflater.inflate(R.layout.save_manager_header, listView, false), null, false
         )
+        if (BuildConfig.DEBUG) {
+            val button = android.widget.Button(this).apply {
+                text = "Cloud Save · LAN test"
+                setOnClickListener { LanSaveTestActivity.open(this@SaveManagerActivity) }
+            }
+            listView.addHeaderView(button, null, false)
+        }
         listView.adapter = adapter
         scopedGameId?.let { applyThemeAccent(GameCatalog.descriptorFor(this, it).accentColor) }
 

@@ -92,6 +92,8 @@
             </intent-filter>
         </activity>
 
+        <activity android:name="io.github.kichikuou.xsystem4.LanSaveTestActivity" android:exported="false" />
+
         <activity android:name="io.github.kichikuou.xsystem4.OnboardingActivity"
             android:exported="false" />
 

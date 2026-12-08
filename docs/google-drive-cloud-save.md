@@ -1,6 +1,6 @@
 # Google Drive cloud save (proposed implementation)
 
-Status: design contract only; no cloud provider or Windows helper is implemented by this document.
+Status: LAN server and manual Windows CLI prototype committed; Android debug synthetic client source added (not built). Production save synchronization, automatic mode and Google Drive are pending.
 
 ## Phase 0 — LAN-first sync (mandatory before Google Drive)
 Use a real local network provider, not merely an in-process mock. The Windows PC is the primary and required MVP host for a lightweight Python 3 server. Android, iPhone, iPad, MacBook (Apple Silicon) and the Windows game-save companion are clients; the companion on the host itself may connect through loopback. macOS hosting is not an MVP requirement. No Google account, internet, paid infrastructure or GitHub Actions required for this phase. The server stays available while the host is awake; offline clients retain local saves.
@@ -21,11 +21,11 @@ Settings > Cloud Save > Local Network: host address, pairing, Test connection, M
 
 ### Ordered milestones / gates
 1. Implement and run server on Windows plus integration tests using two independent clients; exercise no-internet LAN, immutable snapshots, bad token, corrupt hash, interrupted uploads, conflicts and server restart.
-2. Implement shared planner and mode tests; integrate Android and macOS first (Mac branch integration separate from existing work), then iOS/iPadOS and Windows helper. Use the same protocol fixtures across languages.
+2. Prioritize Windows server + Windows companion and Android client as the first usable pair; then implement macOS (separate integration branch) and iOS/iPadOS. Use the same protocol fixtures across languages.
 3. Real LAN matrix: Android to MacBook, MacBook to iPad/iPhone, Windows to AliceHub and reverse (compatible game/format only). Use disposable Rance X test saves and verified round trips before production saves. Confirm Manual produces no transfers on launch, exit, reconnect or pairing; Auto only when explicitly enabled. Verify simultaneous offline play retains both versions, rollback, and unchanged existing iCloud sync.
 4. After LAN gates pass, implement GoogleDriveProvider and OAuth in the same client UI and test real Google authorization, pagination, token renewal and failures. Keep LAN available as a separate provider if desired; do not migrate or combine histories implicitly. Google OAuth configuration and device testing remain external prerequisites.
 
-Status: plan only. Server, pairing, client adapters and cross-device tests have not yet been implemented.
+Status: server and manual CLI implemented as a prototype; Android debug transport/test console source added. Real save integration, Auto, platform builds, and physical device testing remain pending.
 
 ## Scope (phase after LAN validation)
 Use a visible My Drive folder named AliceHub Saves. Android and Apple clients use the official Drive REST API v3 with OAuth and the narrow drive.file scope; create the folder from the app and persist the account-bound Drive folder ID. Do not use appDataFolder: Windows Drive for desktop cannot expose that space. The user authorizes the same Google account on each device once; credentials stay in Android Keystore-backed storage or Apple Keychain. Use platform-specific OAuth client registrations, system browser / supported Google authorization SDKs, and PKCE where supported. Do not embed confidential credentials or use a service account. Account switching must invalidate sync state, not merge accounts. OAuth client IDs and consent configuration must be supplied by the project maintainer.

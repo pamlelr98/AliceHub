@@ -51,6 +51,32 @@ for name, expected in (("enabled", True), ("persisted", True), ("disabled", Fals
     assert state["enabled"] is expected and isinstance(state["games"], list), state
 assert not (root / ".online-consent-v1").exists()
 PY
+# Offline cache cleanup must be scoped to the selected catalog ID.
+CATALOG_ID="$(python3 - "$DATA/catalog.json" <<'PY'
+import json, re, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    games = json.load(f)["games"]
+assert games and re.fullmatch(r"[a-z0-9_-]+", games[0]["id"])
+print(games[0]["id"])
+PY
+)"
+HASH="$(printf '%064d' 0)"
+CACHE="$DATA/.online-v1/$CATALOG_ID"
+mkdir -p "$CACHE"
+printf 'synthetic' > "$CACHE/$HASH.part"
+printf 'synthetic' > "$CACHE/$HASH.resume"
+"$BIN" --macos-online-clear-cache "$CATALOG_ID"
+test ! -e "$CACHE"
+"$BIN" --macos-online-clear-cache "$CATALOG_ID"
+test -d "$DATA/xsystem4/games/Rance X Việt"
+if "$BIN" --macos-online-clear-cache "../"; then echo "Invalid cache ID accepted" >&2; exit 1; fi
+# Refuse symlinked cache directories.
+mkdir -p "$DATA/outside-cache"
+printf 'keep' > "$DATA/outside-cache/$HASH.part"
+ln -s "$DATA/outside-cache" "$CACHE"
+if "$BIN" --macos-online-clear-cache "$CATALOG_ID"; then echo "Symlinked cache accepted" >&2; exit 1; fi
+test -f "$DATA/outside-cache/$HASH.part"
+rm "$CACHE"
 if "$BIN" --macos-import "$DATA"; then echo "Managed root accepted as import" >&2; exit 1; fi
 if "$BIN" --macos-save nonexistent backup; then echo "Unknown game accepted for backup" >&2; exit 1; fi
 echo "Native UI bridge smoke checks passed (synthetic library only; no game launched)."

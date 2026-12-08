@@ -10,6 +10,7 @@
 #include "online_install.h"
 #include <curl/curl.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <sys/file.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -248,6 +249,121 @@ static void transfer_report(void *ctx, uint64_t present, uint64_t received)
 static void transfer_step(void *ctx, const char *step, uint64_t done, uint64_t total)
 { (void)ctx; (void)step; (void)done; (void)total; }
 
+/* Native download IPC uses an app-owned private temporary directory.
+ * Stop requests are cooperative files, not signals or process suspension.
+ * Progress snapshots are atomically replaced; no effect on install success. */
+enum { NATIVE_PAUSED = 75, NATIVE_CANCELED = 76 };
+typedef struct {
+    const char *progress_path, *stop_path, *phase;
+    char detail[256];
+    uint64_t base, total, done, file_size, remaining_after, remaining;
+    uint64_t prior_received, current_received, start, last;
+    double speed;
+    bool remaining_known;
+} NativeDownloadRun;
+
+static bool native_stopping(void *ctx)
+{
+    NativeDownloadRun *run = ctx;
+    return stopping(NULL) || (run && run->stop_path && !access(run->stop_path, F_OK));
+}
+static bool native_cancel_requested(const NativeDownloadRun *run)
+{
+    if (!run->stop_path) return false;
+    FILE *f = fopen(run->stop_path, "rb");
+    if (!f) return false;
+    char word[16] = {0};
+    size_t n = fread(word, 1, sizeof(word) - 1, f);
+    fclose(f);
+    return n == 6 && !strcmp(word, "cancel");
+}
+static uint64_t bounded_add(uint64_t a, uint64_t b)
+{
+    return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+}
+static void native_publish(NativeDownloadRun *run)
+{
+    if (!run->progress_path || !*run->progress_path) return;
+    char temp[HUB_PATH_SIZE];
+    int n = snprintf(temp, sizeof(temp), "%s.tmp", run->progress_path);
+    if (n < 0 || (size_t)n >= sizeof(temp)) return;
+    cJSON *doc = cJSON_CreateObject();
+    if (!doc) return;
+    bool ok = cJSON_AddStringToObject(doc, "phase", run->phase ? run->phase : "preparing") &&
+        cJSON_AddStringToObject(doc, "detail", run->detail) &&
+        cJSON_AddNumberToObject(doc, "done", run->done) &&
+        cJSON_AddNumberToObject(doc, "total", run->total) &&
+        cJSON_AddNumberToObject(doc, "received", bounded_add(run->prior_received, run->current_received)) &&
+        cJSON_AddBoolToObject(doc, "remainingKnown", run->remaining_known) &&
+        cJSON_AddNumberToObject(doc, "remaining", run->remaining) &&
+        cJSON_AddNumberToObject(doc, "speed", run->speed);
+    char *json = ok ? cJSON_PrintUnformatted(doc) : NULL;
+    if (json) {
+        FILE *f = fopen(temp, "wb");
+        if (f) {
+            bool written = fputs(json, f) >= 0;
+            written = !fclose(f) && written;
+            if (!written || rename(temp, run->progress_path)) unlink(temp);
+        }
+        cJSON_free(json);
+    }
+    cJSON_Delete(doc);
+}
+static void native_step(void *ctx, const char *step, uint64_t done, uint64_t total)
+{
+    NativeDownloadRun *run = ctx;
+    if (run->file_size) run->remaining = run->remaining_after;
+    run->prior_received = bounded_add(run->prior_received, run->current_received);
+    run->current_received = run->file_size = 0;
+    run->base = run->done = done; run->total = total;
+    run->start = run->last = hub_monotonic_ns();
+    run->speed = 0;
+    run->phase = !strcmp(step, "Committing verified install") ? "committing" :
+                 !strcmp(step, "Unpacking verified archive") ? "unpacking" :
+                 !strcmp(step, "Checking installed files and free space") ? "checking" : "processing";
+    snprintf(run->detail, sizeof(run->detail), "%s", step);
+    native_publish(run);
+}
+static void native_estimate(void *ctx, uint64_t file_size, uint64_t cached, uint64_t remaining_after)
+{
+    NativeDownloadRun *run = ctx;
+    run->file_size = file_size; run->remaining_after = remaining_after;
+    run->remaining_known = true;
+    run->remaining = bounded_add(remaining_after, file_size > cached ? file_size - cached : 0);
+    native_publish(run);
+}
+static void native_report(void *ctx, uint64_t present, uint64_t received)
+{
+    NativeDownloadRun *run = ctx;
+    run->current_received = received;
+    run->done = bounded_add(run->base, present);
+    if (run->total && run->done > run->total) run->done = run->total;
+    run->remaining = bounded_add(run->remaining_after, run->file_size > present ? run->file_size - present : 0);
+    run->phase = "downloading";
+    uint64_t now = hub_monotonic_ns();
+    if (now - run->last < UINT64_C(250000000)) return;
+    run->last = now;
+    double elapsed = (now - run->start) / 1e9;
+    run->speed = elapsed > 0.001 ? received / elapsed : 0;
+    native_publish(run);
+}
+/* Reject symlinked cache directories; clear only the selected catalog ID's
+ * .part/.resume files, never game directories or saves. Called under lock. */
+static bool native_clear_cache(const char *id)
+{
+    if (!catalog_game(id) || !hub_install_recover(hub_root())) return false;
+    char root[HUB_PATH_SIZE], path[HUB_PATH_SIZE];
+    int n = snprintf(root, sizeof(root), "%s/.online-v1", hub_root());
+    if (n < 0 || (size_t)n >= sizeof(root)) return false;
+    struct stat st;
+    if (lstat(root, &st)) return errno == ENOENT;
+    if (!S_ISDIR(st.st_mode)) return false;
+    n = snprintf(path, sizeof(path), "%s/%s", root, id);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    if (lstat(path, &st)) return errno == ENOENT;
+    return S_ISDIR(st.st_mode) && online_clear_cache(id);
+}
+
 static int online_catalog_json(void)
 {
     cJSON *doc = cJSON_CreateObject();
@@ -268,7 +384,18 @@ static int online_command(int argc, char **argv)
 {
     if (!catalog_game(argv[2])) return fail("Unknown catalog entry");
     if (!network_begin()) return fail("Online access is disabled or HTTPS initialization failed");
-    OnlineTransfer transfer = {.stopping = stopping, .report = transfer_report};
+    NativeDownloadRun run = {0};
+    if (argc == 5) {
+        run.progress_path = getenv("ALICEHUB_NATIVE_DOWNLOAD_PROGRESS");
+        run.stop_path = getenv("ALICEHUB_NATIVE_DOWNLOAD_STOP");
+        run.phase = "preparing";
+        snprintf(run.detail, sizeof(run.detail), "Fetching manifest");
+        native_publish(&run);
+    }
+    OnlineTransfer transfer = {
+        .stopping = native_stopping, .report = native_report,
+        .context = &run, .estimate = native_estimate
+    };
     OnlinePlan plan = {0};
     int result = 1;
     if (argc == 3) {
@@ -290,10 +417,25 @@ static int online_command(int argc, char **argv)
          * to replace a local game. online_install checks again under staging. */
         strcpy(plan.game.instance_id, argv[3]);
         plan.installed = !strcmp(argv[4], "update");
-        if (hub_install_recover(hub_root()) && online_install(argv[2], &plan, &transfer, transfer_step))
+        if (hub_install_recover(hub_root()) && online_install(argv[2], &plan, &transfer, native_step))
             result = 0;
     }
     network_end();
+    if (!result && argc == 5) {
+        run.phase = "completed"; run.done = run.total; run.remaining = 0; run.speed = 0;
+        snprintf(run.detail, sizeof(run.detail), "Installation complete");
+        native_publish(&run);
+    }
+    if (result && argc == 5 && !transfer.rollback_failed && native_stopping(&run)) {
+        /* A stop arriving during the final commit cannot undo a successful
+         * installation. Only a failed, rolled-back install reaches here. */
+        if (!hub_install_recover(hub_root())) return fail("Install recovery needed before stopping");
+        if (native_cancel_requested(&run)) {
+            if (!native_clear_cache(argv[2])) return fail("Canceled install; could not clear download cache");
+            return NATIVE_CANCELED;
+        }
+        return NATIVE_PAUSED;
+    }
     return result ? fail(*transfer.error ? transfer.error : "Online operation failed; check install recovery") : 0;
 }
 static bool fetch_mod(void *context, const ModsRelease *release, const char *path)
@@ -381,6 +523,8 @@ int hub_macos_cli(int argc, char **argv)
         (!strcmp(argv[1], "--macos-mod-install") && argc == 6) ||
         (!strcmp(argv[1], "--macos-mod-local") && argc == 5) ||
         (!strcmp(argv[1], "--macos-mod-remove") && argc == 4)) return mod_command(argc, argv);
+    if (!strcmp(argv[1], "--macos-online-clear-cache") && argc == 3)
+        return native_clear_cache(argv[2]) ? 0 : fail("Could not clear selected download cache");
     if (!strcmp(argv[1], "--macos-online-catalog") && argc == 2) return online_catalog_json();
     if (!strcmp(argv[1], "--macos-online-consent") && argc == 3) {
         bool enable;

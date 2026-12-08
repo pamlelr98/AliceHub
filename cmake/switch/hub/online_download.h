@@ -9,6 +9,9 @@ typedef struct {
     void *context;
     char error[160];
     bool rollback_failed;
+    /* Optional estimate for frontends: current file, resumable bytes, and
+     * estimated network bytes after that file. Zero file size = initial plan. */
+    void (*estimate)(void *, uint64_t file_size, uint64_t cached, uint64_t remaining_after);
 } OnlineTransfer;
 
 bool hub_online_access_enabled(void);

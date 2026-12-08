@@ -356,6 +356,9 @@ bool online_install(const char *id, const OnlinePlan *expected, OnlineTransfer *
         fail(transfer, "Not enough SD space for remaining downloads and staged files");
         goto done;
     }
+    uint64_t remaining_network = plan.download_bytes;
+    if (transfer->estimate)
+        transfer->estimate(transfer->context, 0, 0, remaining_network);
     uint64_t completed = 0, expansion_budget = EXPANSION_LIMIT;
     for (size_t pos = 0; pos < manifest.count; ++pos) {
         size_t i = order[pos];
@@ -367,8 +370,16 @@ bool online_install(const char *id, const OnlinePlan *expected, OnlineTransfer *
         if (reuse[i]) {
             if (!join(payload, target, entry->path))
                 goto done;
-        } else if (!online_fetch_file(id, entry, cache, payload, transfer)) {
-            goto done;
+        } else {
+            if (transfer->estimate) {
+                uint64_t cached = online_cached_bytes(id, entry, cache);
+                if (cached > entry->size) cached = 0;
+                uint64_t needed = entry->size - cached;
+                remaining_network = needed <= remaining_network ? remaining_network - needed : 0;
+                transfer->estimate(transfer->context, entry->size, cached, remaining_network);
+            }
+            if (!online_fetch_file(id, entry, cache, payload, transfer))
+                goto done;
         }
         if (entry->extract) {
             step(transfer->context, "Unpacking verified archive", completed + entry->size, manifest.total);

@@ -88,6 +88,7 @@ if(NOT SWIFT_MIN_OS)
 endif()
 set(MAC_NATIVE_SOURCES
   "${CMAKE_CURRENT_LIST_DIR}/swiftui/MacBridge.swift"
+  "${CMAKE_CURRENT_LIST_DIR}/swiftui/DownloadTasks.swift"
   "${CMAKE_CURRENT_LIST_DIR}/swiftui/ManagementViews.swift"
   "${CMAKE_CURRENT_LIST_DIR}/swiftui/AliceHubMacApp.swift")
 set(MAC_NATIVE_BIN "${CMAKE_BINARY_DIR}/AliceHubNative")

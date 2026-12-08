@@ -348,8 +348,8 @@ private struct MacLauncher: View {
                 }.buttonStyle(.plain).accessibilityAddTraits(active ? [.isSelected] : [])
             }
             sidebarCaption("Management").padding(.top, 18)
-            sidebarAction("Online catalog", "arrow.down.circle") { management = .online }
-            sidebarAction("Download tasks", "tray.and.arrow.down") { management = .online }
+            sidebarAction("Online catalog", "arrow.down.circle", allowDuringDownload: true) { management = .online }
+            sidebarAction("Download tasks", "tray.and.arrow.down", allowDuringDownload: true) { management = .downloads }
             sidebarAction("Classic launcher", "rectangle.on.rectangle") { library.classic() }
             Spacer(minLength: 10)
             Divider().padding(.bottom, 5)
@@ -371,14 +371,14 @@ private struct MacLauncher: View {
         Text(text.uppercased()).font(.system(size: 10, weight: .semibold))
             .tracking(1.1).foregroundColor(.secondary).padding(.horizontal, 10).padding(.bottom, 3)
     }
-    private func sidebarAction(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+    private func sidebarAction(_ title: String, _ icon: String, allowDuringDownload: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: icon).foregroundColor(.secondary).frame(width: 18)
                 Text(title).font(.system(size: 13))
                 Spacer()
             }.padding(.horizontal, 10).padding(.vertical, 10).contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(library.busy)
+        }.buttonStyle(.plain).disabled(library.busy && !(allowDuringDownload && library.activeDownloadID != nil))
     }
     private var searchBox: some View {
         HStack(spacing: 9) {

@@ -21,12 +21,13 @@ extension MacLibrary {
 }
 
 enum NativeManagement: Identifiable {
-    case saves(MacGame), mods(MacGame), online
+    case saves(MacGame), mods(MacGame), online, downloads
     var id: String {
         switch self {
         case .saves(let game): return "saves-" + game.id
         case .mods(let game): return "mods-" + game.id
         case .online: return "online"
+        case .downloads: return "downloads"
         }
     }
 }
@@ -86,7 +87,7 @@ struct NativeManagementView: View {
                 }
                 Spacer()
                 Button("Done") { dismiss() }.buttonStyle(HubActionStyle(theme: theme, primary: false))
-                    .disabled(library.busy).keyboardShortcut(.defaultAction)
+                    .disabled(library.busy && library.activeDownloadID == nil).keyboardShortcut(.defaultAction)
             }.padding(20).background(theme.surface)
             Divider()
             Group {
@@ -94,6 +95,7 @@ struct NativeManagementView: View {
                 case .saves(let game): SavePanel(library: library, game: game, theme: theme)
                 case .mods(let game): ModsPanel(library: library, game: game, theme: theme)
                 case .online: OnlinePanel(library: library, theme: theme)
+                case .downloads: NativeDownloadsPanel(library: library, theme: theme)
                 }
             }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             Divider()
@@ -108,7 +110,7 @@ struct NativeManagementView: View {
             }.padding(14).background(theme.surface)
         }.frame(minWidth: 600, idealWidth: 720, minHeight: 500, idealHeight: 640)
          .background(theme.background).tint(theme.primary)
-         .interactiveDismissDisabled(library.busy)
+         .interactiveDismissDisabled(library.busy && library.activeDownloadID == nil)
          .alert("AliceHub", isPresented: Binding(get: { library.error != nil },
              set: { if !$0 { library.error = nil } })) {
              Button("OK", role: .cancel) { library.error = nil }
@@ -119,6 +121,7 @@ struct NativeManagementView: View {
         case .saves: return "externaldrive"
         case .mods: return "shippingbox"
         case .online: return "arrow.down.circle"
+        case .downloads: return "tray.and.arrow.down"
         }
     }
     private var subtitle: String {
@@ -126,13 +129,15 @@ struct NativeManagementView: View {
         case .saves: return "Import, export and back up game progress."
         case .mods: return "Manage releases and local overlays."
         case .online: return "Review downloads and available disk space."
+        case .downloads: return "Manage active, paused and completed downloads."
         }
     }
     private var title: String {
         switch selection {
         case .saves(let game): return "Save manager — " + game.name
         case .mods(let game): return "MOD manager — " + game.name
-        case .online: return "Online catalog & downloads"
+        case .online: return "Online catalog"
+        case .downloads: return "Download tasks"
         }
     }
 }
@@ -391,6 +396,7 @@ private struct OnlinePanel: View {
     @State private var message = ""
     @State private var showingTerms = false
     @State private var pendingEntry: OnlineEntry?
+    @State private var showingDownloads = false
 
     private var enabled: Bool { catalog?.enabled == true }
 
@@ -401,17 +407,22 @@ private struct OnlinePanel: View {
                     agree: { changeAccess(true) },
                     decline: { showingTerms = false; pendingEntry = nil })
             } else {
-                accessBanner
-                if let entry = selected, let review = plan {
-                    installReview(entry, review)
-                } else {
-                    catalogList
-                }
                 HStack {
-                    Text("Detailed transfer controls are still available in Classic.")
-                        .font(.caption).foregroundColor(.secondary)
+                    Button("Catalog") { showingDownloads = false }
+                        .buttonStyle(HubActionStyle(theme: theme, primary: !showingDownloads))
+                    Button("Downloads (\(library.downloads.count))") { showingDownloads = true }
+                        .buttonStyle(HubActionStyle(theme: theme, primary: showingDownloads))
                     Spacer()
-                    Button("Classic download tasks") { library.classic("online.tasks") }.disabled(library.busy)
+                }
+                if showingDownloads {
+                    NativeDownloadsPanel(library: library, theme: theme)
+                } else {
+                    accessBanner
+                    if let entry = selected, let review = plan {
+                        installReview(entry, review)
+                    } else {
+                        catalogList
+                    }
                 }
             }
             if !message.isEmpty {
@@ -422,7 +433,10 @@ private struct OnlinePanel: View {
                     .padding(10).modifier(HubPanel(theme: theme, radius: 10))
             }
         }
-        .task { await loadCatalog() }
+        .task {
+            if library.activeDownloadID != nil { showingDownloads = true }
+            await loadCatalog()
+        }
         // Reload after a classic window or a native installation closes.
         // Requests themselves don't increment the revision, preventing a reload loop.
         .onChange(of: library.operationRevision) { _ in
@@ -529,9 +543,9 @@ private struct OnlinePanel: View {
                     confirmation = ConfirmOperation(title: review.installed ? "Replace installed game?" : "Download & install?",
                         detail: review.installed ? "This replaces mods and game edits. Separate saves are kept. Continue only if you have a lawful license." :
                             "Download and verify this game, then install it. Continue only if you have a lawful license.") {
-                        library.perform(["--macos-online-install", entry.id, review.instanceID, review.installed ? "update" : "new"],
-                            message: "Downloading and verifying " + entry.title + "…")
-                        selected = nil; plan = nil; message = ""
+                        library.startDownload(id: entry.id, title: entry.title, instanceID: review.instanceID,
+                            update: review.installed, expectedBytes: review.downloadBytes)
+                        selected = nil; plan = nil; message = ""; showingDownloads = true
                     }
                 } label: {
                     Label(review.installed ? "Download update" : "Download & install", systemImage: "arrow.down.circle.fill")

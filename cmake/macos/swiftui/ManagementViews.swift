@@ -72,27 +72,61 @@ private struct ConfirmOperation: Identifiable {
 struct NativeManagementView: View {
     @ObservedObject var library: MacLibrary
     let selection: NativeManagement
+    let theme: MacTheme
     @Environment(\.dismiss) private var dismiss
     var body: some View {
-        VStack(spacing: 12) {
-            HStack {
-                Text(title).font(.title2.bold())
+        VStack(spacing: 0) {
+            HStack(spacing: 13) {
+                Image(systemName: symbol).font(.system(size: 22, weight: .medium))
+                    .foregroundColor(theme.primary).frame(width: 46, height: 46)
+                    .background(theme.primary.opacity(0.12)).clipShape(RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.title2.bold()).lineLimit(2)
+                    Text(subtitle).font(.caption).foregroundColor(.secondary)
+                }
                 Spacer()
-                Button("Done") { dismiss() }.disabled(library.busy).keyboardShortcut(.defaultAction)
-            }
+                Button("Done") { dismiss() }.buttonStyle(HubActionStyle(theme: theme, primary: false))
+                    .disabled(library.busy).keyboardShortcut(.defaultAction)
+            }.padding(20).background(theme.surface)
             Divider()
-            switch selection {
-            case .saves(let game): SavePanel(library: library, game: game)
-            case .mods(let game): ModsPanel(library: library, game: game)
-            case .online: OnlinePanel(library: library)
-            }
-            if library.busy {
-                HStack { ProgressView().controlSize(.small); Text(library.status).font(.callout); Spacer() }
-            } else if !library.notice.isEmpty {
-                Text(library.notice).font(.caption).foregroundColor(.secondary)
-            }
-        }.padding(20).frame(minWidth: 590, idealWidth: 680, minHeight: 470, idealHeight: 570)
+            Group {
+                switch selection {
+                case .saves(let game): SavePanel(library: library, game: game, theme: theme)
+                case .mods(let game): ModsPanel(library: library, game: game, theme: theme)
+                case .online: OnlinePanel(library: library, theme: theme)
+                }
+            }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            Divider()
+            HStack {
+                if library.busy {
+                    ProgressView().controlSize(.small)
+                    Text(library.status).font(.callout)
+                } else if !library.notice.isEmpty {
+                    Label(library.notice, systemImage: "checkmark.circle").font(.callout)
+                } else { Text("Ready").font(.caption).foregroundColor(.secondary) }
+                Spacer()
+            }.padding(14).background(theme.surface)
+        }.frame(minWidth: 600, idealWidth: 720, minHeight: 500, idealHeight: 640)
+         .background(theme.background).tint(theme.primary)
          .interactiveDismissDisabled(library.busy)
+         .alert("AliceHub", isPresented: Binding(get: { library.error != nil },
+             set: { if !$0 { library.error = nil } })) {
+             Button("OK", role: .cancel) { library.error = nil }
+         } message: { Text(library.error ?? "") }
+    }
+    private var symbol: String {
+        switch selection {
+        case .saves: return "externaldrive"
+        case .mods: return "shippingbox"
+        case .online: return "arrow.down.circle"
+        }
+    }
+    private var subtitle: String {
+        switch selection {
+        case .saves: return "Import, export and back up game progress."
+        case .mods: return "Manage releases and local overlays."
+        case .online: return "Review downloads and available disk space."
+        }
     }
     private var title: String {
         switch selection {
@@ -107,6 +141,7 @@ struct NativeManagementView: View {
 private struct SavePanel: View {
     @ObservedObject var library: MacLibrary
     let game: MacGame
+    let theme: MacTheme
     @State private var files: [String] = []
     @State private var message = ""
     @State private var confirmation: ConfirmOperation?
@@ -128,14 +163,21 @@ private struct SavePanel: View {
                     Text(manager).font(.caption).textSelection(.enabled).foregroundColor(.secondary)
                     Button("Reveal management folder") { library.reveal(manager) }
                 }
-                ForEach(operations, id: \.1) { op in
-                    HStack {
-                        VStack(alignment: .leading) { Text(op.0).font(.headline); Text(op.2).font(.caption).foregroundColor(.secondary) }
-                        Spacer()
+                Text("Save operations").font(.headline)
+                ForEach(operations.indices, id: \.self) { index in
+                    let op = operations[index]
+                    HStack(spacing: 12) {
+                        Image(systemName: saveSymbol(op.1)).foregroundColor(theme.primary)
+                            .frame(width: 34, height: 34).background(theme.primary.opacity(0.10))
+                            .clipShape(RoundedRectangle(cornerRadius: 9))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(op.0).font(.system(size: 13, weight: .semibold))
+                            Text(op.2).font(.caption).foregroundColor(.secondary)
+                        }
+                        Spacer(minLength: 0)
                         Button("Run") { confirmation = ConfirmOperation(title: op.0, detail: op.2) { run(op.1) } }
-                            .disabled(library.busy)
-                    }.padding(8)
-                    Divider()
+                            .buttonStyle(HubActionStyle(theme: theme, primary: false)).disabled(library.busy)
+                    }.padding(12).modifier(HubPanel(theme: theme, radius: 11))
                 }
                 if !message.isEmpty { Text(message).font(.callout).textSelection(.enabled) }
                 Text("Active save folder").font(.headline)
@@ -150,6 +192,16 @@ private struct SavePanel: View {
         .alert(item: $confirmation) { item in
             Alert(title: Text(item.title), message: Text(item.detail),
                   primaryButton: .default(Text("Continue"), action: item.action), secondaryButton: .cancel())
+        }
+    }
+    private func saveSymbol(_ operation: String) -> String {
+        switch operation {
+        case "backup": return "archivebox"
+        case "restore": return "clock.arrow.circlepath"
+        case "prepare": return "folder.badge.plus"
+        case "export", "export-pc", "push": return "square.and.arrow.up"
+        case "import", "pull": return "square.and.arrow.down"
+        default: return "arrow.triangle.2.circlepath"
         }
     }
     private func reloadFiles() {
@@ -172,6 +224,7 @@ private struct SavePanel: View {
 private struct ModsPanel: View {
     @ObservedObject var library: MacLibrary
     let game: MacGame
+    let theme: MacTheme
     @State private var categories: [ModCategory] = []
     @State private var selected: ModCategory?
     @State private var releases: [ModRelease] = []
@@ -204,8 +257,8 @@ private struct ModsPanel: View {
                                 }.disabled(library.busy || !category.readable)
                             }
                         }
-                    }.padding(8)
-                    Divider()
+                    }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                     .modifier(HubPanel(theme: theme))
                 }
                 if let category = selected {
                     Text(category.title + " — releases").font(.headline)
@@ -222,8 +275,7 @@ private struct ModsPanel: View {
                                     library.perform(["--macos-mod-install", game.id, String(category.kind), String(release.fileID), release.sha], message: "Installing verified overlay…")
                                 }
                             }.disabled(library.busy || !category.readable)
-                        }.padding(6)
-                        Divider()
+                        }.padding(12).modifier(HubPanel(theme: theme, radius: 11))
                     }
                 }
                 if !message.isEmpty { Text(message).font(.callout).textSelection(.enabled) }
@@ -268,6 +320,7 @@ private struct ModsPanel: View {
 @MainActor
 private struct OnlinePanel: View {
     @ObservedObject var library: MacLibrary
+    let theme: MacTheme
     @State private var catalog: OnlineCatalog?
     @State private var query = ""
     @State private var selected: OnlineEntry?
@@ -285,7 +338,10 @@ private struct OnlinePanel: View {
             if catalog?.enabled != true {
                 Text("Review the existing AliceHub online terms and enable access before downloading. Use only files you have the right to use.").font(.caption).foregroundColor(.secondary)
             }
-            TextField("Search catalog", text: $query)
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                TextField("Search catalog", text: $query).textFieldStyle(.plain)
+            }.padding(12).modifier(HubPanel(theme: theme, radius: 10))
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     if let selected = selected, let plan = plan {
@@ -307,8 +363,7 @@ private struct OnlinePanel: View {
                             Text(entry.title).font(.body)
                             Spacer()
                             Button("Review") { inspect(entry) }.disabled(library.busy || catalog?.enabled != true)
-                        }.padding(6)
-                        Divider()
+                        }.padding(12).modifier(HubPanel(theme: theme, radius: 11))
                     }
                     if !message.isEmpty { Text(message).font(.callout).textSelection(.enabled) }
                 }

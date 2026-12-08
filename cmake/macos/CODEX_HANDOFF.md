@@ -22,7 +22,7 @@
 | Feature common ancestor / old fork main | d87d2db52d614319319f2881b6004bc7ce8c263e |
 | Feature head before this documentation commit | a237dbdadaca0990dd3296d9a90b71badec35787 |
 
-The feature had 3 commits of its own and was behind updated main by 17 commits. This documentation adds another feature commit; do not hardcode ahead/behind counts after fetching. The main sync succeeded; the feature merge has NOT been done. No native compilation, game launch or DMG build has been verified. The original feature commits were:
+Historical snapshot: the feature initially lagged main by 17 commits. UPDATE: merge commit 0b0229d018782709a3cf2917334527a4b0da90eb integrated all 25 commits through upstream 24a05ff662e9e77888362f557aa2e29a937839e9. This is already on feat/macos-arm64; do not redo the merge if that upstream SHA is an ancestor. Fetch and verify current state. No native compilation, game launch or DMG build has been verified. The original feature commits were:
 
 - f5d9db73c95a5a60866d689b384cdc9e4c791458: port plan
 - 23557744f1e5294ac87df3734388dacf10ccfe64: Darwin path/platform adaptations
@@ -188,4 +188,4 @@ This package can still reference /opt/homebrew and is not redistributable as-is.
 - [ ] Developer DMG tested; portable DMG separate milestone, no false claim.
 - [ ] Update this handoff with test commands, actual results, unresolved bugs, changed files and next steps. Keep source commits small and local until push is explicitly authorized.
 
-The required next action is **merge current main into feature, including SwiftUI/bridge changes, then run the native local build and fix concrete errors**, not more planning. The new app.c edit also overlaps upstream. Run `bash scripts/test-macos-ui.sh` after compilation and follow `NATIVE_UI.md` for frontend validation and management migration. If blocked, leave the feature in a coherent state, identify exact failing command and error, and give a reproducible next action.
+The required next action is **run the native local build and fix concrete errors** after checking git ancestry. The feature already includes upstream through 24a05ff6. Run `bash scripts/test-macos-ui.sh` after compilation and follow `NATIVE_UI.md` for the redesigned cover-grid/list UI, management screens and visual validation. Keep existing backend behavior and do not claim a working build until verified. If blocked, leave the feature in a coherent state, identify exact failing command and error, and give a reproducible next action.

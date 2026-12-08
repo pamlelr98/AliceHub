@@ -55,9 +55,10 @@ private enum LibraryFilter: String, CaseIterable {
         }
     }
 }
-private struct MacTheme {
+struct MacTheme {
     let background, surface, variant, primary, onPrimary: Color
     static let names = ["Indigo", "Sakura", "Ocean", "Forest", "Amber", "Violet", "Custom"]
+    var outline: Color { primary.opacity(0.13) }
     static func color(_ hex: UInt32) -> Color {
         Color(red: Double((hex >> 16) & 255) / 255,
               green: Double((hex >> 8) & 255) / 255, blue: Double(hex & 255) / 255)
@@ -80,30 +81,156 @@ private struct MacTheme {
         }
         let cleaned = custom.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
         let accent = name == "Custom" && cleaned.count == 6 ? UInt32(cleaned, radix: 16) : nil
+        let foreground: UInt32
+        if let accent = accent {
+            func linear(_ component: UInt32) -> Double {
+                let s = Double(component) / 255.0
+                return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4)
+            }
+            let luminance = 0.2126 * linear((accent >> 16) & 255) +
+                            0.7152 * linear((accent >> 8) & 255) + 0.0722 * linear(accent & 255)
+            foreground = luminance > 0.179 ? 0x000000 : 0xFFFFFF
+        } else { foreground = values[4] }
         return MacTheme(background: color(values[0]), surface: color(values[1]), variant: color(values[2]),
-                        primary: color(accent ?? values[3]), onPrimary: color(values[4]))
+                        primary: color(accent ?? values[3]), onPrimary: color(foreground))
     }
 }
-private struct MacArtwork: View {
+// Shared surface language for the library and management sheets.
+struct HubPanel: ViewModifier {
+    let theme: MacTheme
+    var radius: CGFloat = 14
+    func body(content: Content) -> some View {
+        content
+            .background(theme.surface)
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(theme.outline, lineWidth: 1).allowsHitTesting(false))
+    }
+}
+
+struct HubActionStyle: ButtonStyle {
+    let theme: MacTheme
+    var primary = true
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .semibold))
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .foregroundColor(primary ? theme.onPrimary : theme.primary)
+            .background(primary ? theme.primary : theme.variant)
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.45)
+    }
+}
+
+struct MacArtwork: View {
     let game: MacGame
     let theme: MacTheme
-    var size: CGFloat = 64
+    var size: CGFloat = 56
+    var cover = false
     private static let cache = NSCache<NSString, NSImage>()
+
     private var image: NSImage? {
         guard let path = game.artworkPath else { return nil }
-        if let cached = Self.cache.object(forKey: path as NSString) { return cached }
-        guard let image = NSImage(contentsOfFile: path) else { return nil }
+        // Invalidate the cache when an import/MOD replaces the artwork.
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let stamp = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let key = "\(path)-\(stamp)" as NSString
+        if let cached = Self.cache.object(forKey: key) { return cached }
+        guard let image = NSImage(contentsOfFile: path), image.isValid else { return nil }
         Self.cache.countLimit = 128
-        Self.cache.setObject(image, forKey: path as NSString)
+        Self.cache.setObject(image, forKey: key)
         return image
     }
+    private var picture: some View {
+        GeometryReader { geo in
+            ZStack {
+                LinearGradient(colors: [theme.variant, theme.primary.opacity(0.16)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                if let image = image {
+                    if cover {
+                        // Soft edge-fill behind the intact artwork, never stretch covers.
+                        Image(nsImage: image).resizable().scaledToFill()
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .clipped().blur(radius: 18).opacity(0.25)
+                    }
+                    Image(nsImage: image).resizable().scaledToFit()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                } else {
+                    Image(systemName: "gamecontroller")
+                        .font(.system(size: cover ? 36 : size * 0.38, weight: .light))
+                        .foregroundColor(theme.primary.opacity(0.8))
+                }
+            }.frame(width: geo.size.width, height: geo.size.height).clipped()
+        }
+    }
     var body: some View {
-        ZStack {
-            theme.variant
-            if let image = image { Image(nsImage: image).resizable().scaledToFit().padding(3) }
-            else { Image(systemName: "gamecontroller.fill").font(.system(size: size * 0.38)).foregroundColor(theme.primary) }
-        }.frame(width: size, height: size)
-         .clipShape(RoundedRectangle(cornerRadius: size * 0.24)).accessibilityHidden(true)
+        Group {
+            if cover { picture.aspectRatio(16.0 / 10.0, contentMode: .fit) }
+            else { picture.frame(width: size, height: size) }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: cover ? 10 : 9, style: .continuous))
+        .accessibilityHidden(true)
+    }
+}
+
+private struct HubGameCard: View {
+    let game: MacGame
+    let theme: MacTheme
+    let favorite: Bool
+    let compact: Bool
+    let open: () -> Void
+    let toggle: () -> Void
+    @State private var hovering = false
+    private var info: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(game.name).font(.system(size: 14, weight: .semibold)).lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 6) {
+                Circle().fill(Color.green).frame(width: 6, height: 6)
+                Text(game.engineLabel).font(.caption).foregroundColor(.secondary).lineLimit(1)
+            }.accessibilityLabel("Installed, " + game.engineLabel)
+        }
+    }
+    private var favoriteButton: some View {
+        Button(action: toggle) {
+            Image(systemName: favorite ? "star.fill" : "star")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(favorite ? .orange : .secondary)
+                .frame(width: 28, height: 28)
+                .background(theme.surface.opacity(0.92))
+                .clipShape(Circle())
+        }.buttonStyle(.plain)
+         .help(favorite ? "Remove from favorites" : "Add to favorites")
+         .accessibilityLabel(favorite ? "Remove from favorites" : "Add to favorites")
+    }
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Button(action: open) {
+                Group {
+                    if compact {
+                        HStack(spacing: 14) {
+                            MacArtwork(game: game, theme: theme, size: 52)
+                            info
+                            Spacer(minLength: 24)
+                            Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 12) {
+                            MacArtwork(game: game, theme: theme, cover: true)
+                            info.frame(minHeight: 40, alignment: .topLeading)
+                        }
+                    }
+                }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                 .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            favoriteButton.padding(compact ? 12 : 17)
+                .padding(.trailing, compact ? 18 : 0)
+        }
+        .modifier(HubPanel(theme: theme, radius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(theme.primary.opacity(hovering ? 0.55 : 0),
+                 lineWidth: 1).allowsHitTesting(false))
+        .onHover { hovering = $0 }
     }
 }
 @MainActor
@@ -115,6 +242,7 @@ private struct MacLauncher: View {
     @AppStorage("macos.customAccent") private var customAccent = "#D84374"
     @AppStorage("macos.favoriteIDs") private var favoritesJSON = "[]"
     @AppStorage("macos.sort") private var sort = "Name"
+    @AppStorage("macos.layout") private var layout = "Grid"
     @State private var filter = LibraryFilter.all
     @State private var query = ""
     @State private var selectedID: String?
@@ -122,7 +250,8 @@ private struct MacLauncher: View {
     @State private var management: NativeManagement?
     @State private var dropTarget = false
     @State private var dropURL: URL?
-    private var theme: MacTheme { MacTheme.make(palette, dark: colorScheme == .dark, custom: customAccent) }
+    private var isDark: Bool { appearance == "Dark" || (appearance == "System" && colorScheme == .dark) }
+    private var theme: MacTheme { MacTheme.make(palette, dark: isDark, custom: customAccent) }
     private var favorites: Set<String> {
         Set((try? JSONDecoder().decode([String].self, from: Data(favoritesJSON.utf8))) ?? [])
     }
@@ -145,7 +274,7 @@ private struct MacLauncher: View {
     }
     var body: some View {
         HSplitView {
-            sidebar.frame(minWidth: 175, idealWidth: 210, maxWidth: 270)
+            sidebar.frame(minWidth: 190, idealWidth: 215, maxWidth: 275)
             VStack(spacing: 0) {
                 if let game = selected { detail(game) } else { home }
                 Divider()
@@ -157,8 +286,8 @@ private struct MacLauncher: View {
                     Spacer()
                     Button { library.chooseImport() } label: {
                         Label("Import game", systemImage: "plus")
-                    }.buttonStyle(.borderedProminent).disabled(library.busy)
-                }.padding(14)
+                    }.buttonStyle(HubActionStyle(theme: theme)).disabled(library.busy)
+                }.padding(.horizontal, 22).padding(.vertical, 12).background(theme.surface)
             }.frame(minWidth: 500).background(theme.background)
         }
         .background(theme.background).tint(theme.primary)
@@ -171,7 +300,7 @@ private struct MacLauncher: View {
         }
         .sheet(isPresented: $settingsPresented) { settings }
         .sheet(item: $management) { item in
-            NativeManagementView(library: library, selection: item)
+            NativeManagementView(library: library, selection: item, theme: theme)
         }
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: $dropTarget) { providers in
             guard !library.busy, providers.count == 1, let provider = providers.first else { return false }
@@ -192,135 +321,212 @@ private struct MacLauncher: View {
         .task { if library.root.isEmpty { library.refresh() } }
     }
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("AliceHub", systemImage: "gamecontroller.fill").font(.title2.bold())
-                .foregroundColor(theme.primary).padding(.bottom, 16)
-            Text("LIBRARY").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 11) {
+                Image(systemName: "gamecontroller.fill").font(.system(size: 20, weight: .medium))
+                    .foregroundColor(theme.onPrimary).frame(width: 38, height: 38)
+                    .background(theme.primary).clipShape(RoundedRectangle(cornerRadius: 11))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("AliceHub").font(.system(size: 19, weight: .bold))
+                    Text("Game library").font(.caption).foregroundColor(.secondary)
+                }
+            }.padding(.vertical, 12).padding(.bottom, 14)
+            sidebarCaption("Library")
             ForEach(LibraryFilter.allCases, id: \.self) { item in
+                let active = item == filter && selectedID == nil
                 Button { filter = item; selectedID = nil } label: {
-                    HStack {
-                        Label(item.title, systemImage: item.symbol)
-                        Spacer()
-                        if item == filter && selectedID == nil { Image(systemName: "checkmark") }
-                    }.padding(10).background(item == filter && selectedID == nil ? theme.variant : Color.clear)
+                    HStack(spacing: 10) {
+                        Image(systemName: item.symbol).frame(width: 18)
+                        Text(item.title).font(.system(size: 13, weight: active ? .semibold : .regular))
+                        Spacer(minLength: 0)
+                        Text("\(count(item))").font(.caption.monospacedDigit()).foregroundColor(.secondary)
+                    }.foregroundColor(active ? theme.primary : .primary)
+                     .padding(.horizontal, 10).padding(.vertical, 10)
+                     .background(active ? theme.primary.opacity(0.12) : Color.clear)
                      .clipShape(RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(.plain)
+                     .contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityAddTraits(active ? [.isSelected] : [])
             }
-            Divider().padding(.vertical, 8)
-            Text("MANAGEMENT").font(.caption.weight(.semibold)).foregroundColor(.secondary)
+            sidebarCaption("Management").padding(.top, 18)
             sidebarAction("Online catalog", "arrow.down.circle") { management = .online }
             sidebarAction("Download tasks", "tray.and.arrow.down") { management = .online }
             sidebarAction("Classic launcher", "rectangle.on.rectangle") { library.classic() }
-            Spacer()
-            Text("Native ARM64 • Experimental").font(.caption2).foregroundColor(.secondary)
-        }.padding(16).frame(maxHeight: .infinity, alignment: .topLeading).background(theme.surface)
+            Spacer(minLength: 10)
+            Divider().padding(.bottom, 5)
+            sidebarAction("Settings", "gearshape") { settingsPresented = true }
+            HStack(spacing: 5) {
+                Circle().fill(theme.primary).frame(width: 6, height: 6)
+                Text("ARM64 · Development build").font(.caption2).foregroundColor(.secondary)
+            }.padding(.horizontal, 10).padding(.top, 8)
+        }.padding(14).frame(maxHeight: .infinity, alignment: .topLeading).background(theme.surface)
+    }
+    private func count(_ item: LibraryFilter) -> Int {
+        switch item {
+        case .all: return library.games.count
+        case .favorites: return library.games.filter { favorites.contains($0.id) }.count
+        default: return library.games.filter { $0.engine == item.rawValue }.count
+        }
+    }
+    private func sidebarCaption(_ text: String) -> some View {
+        Text(text.uppercased()).font(.system(size: 10, weight: .semibold))
+            .tracking(1.1).foregroundColor(.secondary).padding(.horizontal, 10).padding(.bottom, 3)
     }
     private func sidebarAction(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(title, systemImage: icon).frame(maxWidth: .infinity, alignment: .leading).padding(10)
+            HStack(spacing: 10) {
+                Image(systemName: icon).foregroundColor(.secondary).frame(width: 18)
+                Text(title).font(.system(size: 13))
+                Spacer()
+            }.padding(.horizontal, 10).padding(.vertical, 10).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(library.busy)
+    }
+    private var searchBox: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+            TextField("Search your library", text: $query).textFieldStyle(.plain)
+                .accessibilityLabel("Search your library")
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
+                }.buttonStyle(.plain).help("Clear search")
+            }
+        }.padding(.horizontal, 12).padding(.vertical, 10)
+         .modifier(HubPanel(theme: theme, radius: 9))
+    }
+    private var libraryHeader: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(filter == .all ? "Your library" : filter.title)
+                    .font(.system(size: 30, weight: .bold, design: .default))
+                Text("\(count(filter)) games · Ready to explore")
+                    .font(.subheadline).foregroundColor(.secondary)
+            }
+            searchBox
+            HStack {
+                Text("\(visibleGames.count) \(visibleGames.count == 1 ? "game" : "games")")
+                    .font(.caption.weight(.medium)).foregroundColor(.secondary)
+                Spacer()
+                Picker("Sort", selection: $sort) {
+                    Text("Name").tag("Name")
+                    Text("Engine").tag("Engine")
+                }.frame(width: 132)
+                Picker("View", selection: $layout) {
+                    Image(systemName: "square.grid.2x2").tag("Grid")
+                    Image(systemName: "list.bullet").tag("List")
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 78)
+            }
+        }
     }
     private var home: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                HStack {
-                    Image(systemName: "magnifyingglass").foregroundColor(.secondary)
-                    TextField("Search games", text: $query).textFieldStyle(.plain)
-                    if !query.isEmpty { Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain) }
-                }.padding(12).background(theme.surface).clipShape(RoundedRectangle(cornerRadius: 12))
-                HStack {
-                    Text(filter.title).font(.title2.bold())
-                    Spacer()
-                    Picker("Sort", selection: $sort) { Text("Name").tag("Name"); Text("Engine").tag("Engine") }.frame(width: 160)
-                }
+                libraryHeader
                 if visibleGames.isEmpty {
                     VStack(spacing: 12) {
-                        Image(systemName: "gamecontroller").font(.largeTitle).foregroundColor(.secondary)
-                        Text(query.isEmpty ? "No games to show" : "No matching games").font(.headline)
+                        Image(systemName: query.isEmpty ? "square.grid.2x2" : "magnifyingglass")
+                            .font(.system(size: 34, weight: .light)).foregroundColor(theme.primary)
+                            .frame(width: 70, height: 70).background(theme.variant)
+                            .clipShape(RoundedRectangle(cornerRadius: 18))
+                        Text(query.isEmpty ? "Nothing here yet" : "No matching games").font(.title3.bold())
+                        Text(query.isEmpty ? "Import a game folder or archive, or drop it here." :
+                             "Try another title or clear your search.")
+                            .foregroundColor(.secondary).font(.callout).multilineTextAlignment(.center)
                         Button(query.isEmpty ? "Import game" : "Clear search") {
                             if query.isEmpty { library.chooseImport() } else { query = "" }
-                        }.disabled(library.busy)
-                    }.frame(maxWidth: .infinity).padding(48)
+                        }.buttonStyle(HubActionStyle(theme: theme)).disabled(library.busy)
+                    }.padding(38).frame(maxWidth: .infinity)
+                     .modifier(HubPanel(theme: theme, radius: 18))
                 } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 14)], spacing: 14) {
+                    let compact = layout == "List"
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: compact ? 420 : 196), spacing: 16)], spacing: 16) {
                         ForEach(visibleGames) { game in
-                            Button { selectedID = game.id } label: {
-                                HStack(spacing: 16) {
-                                    MacArtwork(game: game, theme: theme)
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        Text(game.name).font(.headline).lineLimit(2)
-                                        HStack(spacing: 6) {
-                                            Text("Installed").font(.caption.bold()).foregroundColor(.green)
-                                            Text(game.engineLabel).font(.caption).foregroundColor(.secondary)
-                                        }
-                                        if favorites.contains(game.id) { Label("Favorite", systemImage: "star.fill").font(.caption).foregroundColor(.orange) }
-                                    }
-                                    Spacer(minLength: 0)
-                                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundColor(.secondary)
-                                }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-                                 .background(theme.surface).clipShape(RoundedRectangle(cornerRadius: 22))
-                            }.buttonStyle(.plain).contextMenu {
-                                Button("Start game") { library.play(game) }.disabled(library.busy)
-                                Button(favorites.contains(game.id) ? "Remove favorite" : "Add favorite") { toggleFavorite(game) }
-                                Button("Reveal in Finder") { library.reveal(game.path) }
-                            }
+                            HubGameCard(game: game, theme: theme, favorite: favorites.contains(game.id),
+                                        compact: compact, open: { selectedID = game.id },
+                                        toggle: { toggleFavorite(game) })
+                                .contextMenu {
+                                    Button("Start game") { library.play(game) }.disabled(library.busy)
+                                    Button(favorites.contains(game.id) ? "Remove favorite" : "Add favorite") { toggleFavorite(game) }
+                                    Button("Reveal in Finder") { library.reveal(game.path) }
+                                }
                         }
                     }
                 }
-            }.padding(20).frame(maxWidth: 1000).frame(maxWidth: .infinity)
+            }.padding(24).frame(maxWidth: 1440).frame(maxWidth: .infinity)
         }
     }
     private func detail(_ game: MacGame) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                Button { selectedID = nil } label: { Label("Back to library", systemImage: "chevron.left") }
+                Button { selectedID = nil } label: { Label("Library", systemImage: "chevron.left") }
                     .buttonStyle(.plain).foregroundColor(theme.primary)
-                VStack(spacing: 12) {
-                    MacArtwork(game: game, theme: theme, size: 100)
-                    Text(game.name).font(.title2.bold()).multilineTextAlignment(.center)
-                    HStack {
-                        Text("Installed").foregroundColor(.green)
-                        Text(game.engineLabel).foregroundColor(.secondary)
-                    }.font(.callout)
-                    Button { library.play(game) } label: { Label("Start game", systemImage: "play.fill").frame(maxWidth: .infinity) }
-                        .buttonStyle(.borderedProminent).controlSize(.large).disabled(library.busy)
-                    if let encoding = game.encoding { Text("Text encoding: \(encoding)").font(.caption).foregroundColor(.secondary) }
-                }.padding(20).frame(maxWidth: .infinity).background(theme.surface).clipShape(RoundedRectangle(cornerRadius: 22))
-                VStack(alignment: .leading, spacing: 10) {
-                    Label("Local game directory", systemImage: "folder").font(.headline)
+                detailHero(game)
+                Text("Manage game").font(.title3.bold())
+                VStack(spacing: 0) {
+                    managementRow("Save manager", "Back up, import, export and sync your saves", "externaldrive") { management = .saves(game) }
+                    if game.engine != "system3" {
+                        Divider().padding(.leading, 62)
+                        managementRow("MODs and translation patches", "Browse releases or install a local archive", "shippingbox") { management = .mods(game) }
+                    }
+                    Divider().padding(.leading, 62)
+                    managementRow("Advanced settings", "Engine configuration and additional tools", "slider.horizontal.3") { library.classic("details", game: game) }
+                }.modifier(HubPanel(theme: theme))
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("Game files", systemImage: "folder").font(.headline)
                     Text(game.path).textSelection(.enabled).font(.callout).foregroundColor(.secondary)
                     HStack {
                         Button("Reveal in Finder") { library.reveal(game.path) }
                         if let save = game.savePath { Button("Save folder") { library.reveal(save) } }
                     }.disabled(library.busy)
-                }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(theme.surface)
-                 .clipShape(RoundedRectangle(cornerRadius: 18))
-                Text("Game management").font(.title3.bold())
-                VStack(spacing: 0) {
-                    managementRow("Save manager", "externaldrive") { management = .saves(game) }
-                    if game.engine != "system3" {
-                        Divider()
-                        managementRow("MODs and translation patches", "shippingbox") { management = .mods(game) }
-                    }
-                    Divider()
-                    managementRow("More game settings", "slider.horizontal.3") { library.classic("details", game: game) }
-                }.background(theme.surface).clipShape(RoundedRectangle(cornerRadius: 18))
-                Text("Advanced options remain available in the classic launcher.").font(.caption).foregroundColor(.secondary)
-                Button { toggleFavorite(game) } label: {
-                    Label(favorites.contains(game.id) ? "Remove favorite" : "Add favorite",
-                          systemImage: favorites.contains(game.id) ? "star.fill" : "star")
-                }.buttonStyle(.bordered)
-            }.padding(20).frame(maxWidth: 700).frame(maxWidth: .infinity)
+                }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
+                 .modifier(HubPanel(theme: theme))
+            }.padding(24).frame(maxWidth: 1020).frame(maxWidth: .infinity)
         }
     }
-    private func managementRow(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+    private func detailHero(_ game: MacGame) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            MacArtwork(game: game, theme: theme, cover: true)
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Label("Installed", systemImage: "checkmark.circle.fill").foregroundColor(.green)
+                    Text("·").foregroundColor(.secondary)
+                    Text(game.engineLabel).foregroundColor(.secondary)
+                }.font(.caption.weight(.medium))
+                Text(game.name).font(.system(size: 28, weight: .bold)).fixedSize(horizontal: false, vertical: true)
+                if let encoding = game.encoding {
+                    Label("Text encoding: " + encoding, systemImage: "textformat")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            }
+            HStack(spacing: 10) {
+                Button { library.play(game) } label: {
+                    Label("Play game", systemImage: "play.fill").frame(minWidth: 100)
+                }.buttonStyle(HubActionStyle(theme: theme)).disabled(library.busy)
+                Button { toggleFavorite(game) } label: {
+                    Label(favorites.contains(game.id) ? "Favorited" : "Favorite",
+                          systemImage: favorites.contains(game.id) ? "star.fill" : "star")
+                }.buttonStyle(HubActionStyle(theme: theme, primary: false))
+                Spacer(minLength: 0)
+            }
+        }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
+         .background(LinearGradient(colors: [theme.primary.opacity(0.10), theme.surface],
+                     startPoint: .topLeading, endPoint: .bottomTrailing))
+         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+         .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(theme.outline, lineWidth: 1))
+    }
+    private func managementRow(_ title: String, _ subtitle: String, _ symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack {
-                Image(systemName: symbol).foregroundColor(theme.primary).frame(width: 28)
-                Text(title).font(.body.weight(.medium))
-                Spacer()
+            HStack(spacing: 14) {
+                Image(systemName: symbol).foregroundColor(theme.primary).frame(width: 34, height: 34)
+                    .background(theme.primary.opacity(0.10)).clipShape(RoundedRectangle(cornerRadius: 9))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.body.weight(.medium))
+                    Text(subtitle).font(.caption).foregroundColor(.secondary)
+                }
+                Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
-            }.padding(16).contentShape(Rectangle())
+            }.padding(14).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(library.busy)
     }
     private var settings: some View {
@@ -336,7 +542,7 @@ private struct MacLauncher: View {
             Text("Theme color").font(.headline)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 106), spacing: 10)], spacing: 10) {
                 ForEach(MacTheme.names, id: \.self) { name in
-                    let preview = MacTheme.make(name, dark: colorScheme == .dark, custom: customAccent)
+                    let preview = MacTheme.make(name, dark: isDark, custom: customAccent)
                     Button { palette = name } label: {
                         VStack(spacing: 7) {
                             RoundedRectangle(cornerRadius: 6).fill(preview.primary).frame(height: 22)
